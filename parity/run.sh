@@ -28,7 +28,10 @@ SEED=${SEED:-20261205}
 SITE=/usr/local/lib/python3.12/site-packages
 BG=(); command -v taskpolicy >/dev/null && BG=(taskpolicy -b)   # macOS: background priority
 run() { "${BG[@]}" "$DOCKER" run --rm --network none "$@"; }
-data() { rm -rf "$P/$1/data"; mkdir -p "$P/$1/data"; chmod 777 "$P/$1/data"; }   # the image runs as uid 10001
+clean() {  # files the image wrote as uid 10001 may not be ours to delete (Linux hosts): delete them from inside it
+  rm -rf "$P/$1/data" 2>/dev/null || run --user 0 -v "$P/$1:/d" --entrypoint rm "$REF_IMAGE" -rf /d/data
+}
+data() { clean "$1"; mkdir -p "$P/$1/data"; chmod 777 "$P/$1/data"; }   # the image runs as uid 10001
 test_() {  # fails the part if a test fails, or skips for want of its data
   local out
   out=$(cd "$C" && "${BG[@]}" cargo test --release -j 2 "$@" -- --nocapture --test-threads 1 2>&1) || { echo "$out" | tail -30; return 1; }
@@ -147,7 +150,7 @@ for part in "${parts[@]}"; do
   echo "== $part"
   set +e; (set -e; "part_$part"); rc=$?; set -e   # not under `if`: errexit must stay on inside the part
   if [ $rc -eq 0 ]; then
-    [ "${KEEP_DATA:-}" = 1 ] || [ "$part" = cpu ] || rm -rf "$P/$part/data"
+    [ "${KEEP_DATA:-}" = 1 ] || [ "$part" = cpu ] || clean "$part"
   else
     failed+=("$part")
   fi
