@@ -18,10 +18,10 @@ PP-OCRv5 models (Apache-2.0), converted to ONNX.
 
 | | Python (RapidOCR 3.10) | ocrblaze |
 |---|---|---|
-| Memory peak, contract check (`check/check.sh` run 1: full-size pages, alone and 4 at once; cgroup peak) | 541 MiB¹ | 127–153 MiB² |
+| Memory peak, contract check (`check/check.sh` run 1: full-size pages, alone and 4 at once; cgroup peak) | 541 MiB¹ | 127–153 MiB² (arm64, tiles); 420 MiB³ (x86_64, whole detector) |
 | Memory after the check | | 63 MiB² |
 | Time per page | | same as Python within noise¹ |
-| Answers identical to the reference (40 generated pages: every `/ocr`, `/line`, `/crop`, `/rotate`) | n/a | 216 / 216 |
+| Answers identical to the reference (40 generated pages: every `/ocr`, `/line`, `/crop`, `/rotate`) | n/a | 216 / 216 on each of arm64 and x86_64 |
 
 ¹ Measured on the Python HTTP service this server was ported from (RapidOCR 3.10, same models and settings), on
 the same check. That service is not public, and `parity/reference` is a library rather than a server, so these two
@@ -29,6 +29,7 @@ figures cannot be reproduced from this repository.
 ² linux/arm64 in a 2-CPU VM, this repository's image, 2026-12-05 (`check/check.sh`, which fails the build above
 300 MiB). The cgroup peak also counts 30–45 MiB of library and model files cached on a cold start, so it moves
 between runs.
+³ linux/amd64 on GitHub's ubuntu-24.04 runner, 2026-12-05, one CI run of `check/check.sh` (limit 500 MiB there).
 
 The speed is the same because nearly all the time goes to the two ONNX models, which both run on the same ONNX
 Runtime: of about 1 s for a 900×1300 receipt, the detector takes ~340 ms, the recogniser ~600 ms and everything
@@ -163,7 +164,7 @@ run.
 `check/check.sh` is the contract check for the image. It runs the image hardened (read-only, no capabilities,
 non-root, 1 GiB) in three ways: with no network at all, on a published port with a check that nothing connects
 out, and with no token (fail closed). It also fails if any recognised text reaches the log, or if the memory peak
-passes 300 MiB (450 MiB on x86_64, which runs the whole detector). CI runs it on every pull request and every push to main.
+passes 300 MiB (500 MiB on x86_64, which runs the whole detector). CI runs it on every pull request and every push to main.
 
 ## Limits
 

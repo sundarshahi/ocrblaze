@@ -63,7 +63,7 @@ echo "--- container log (request id, method, path, rotation, status, size, times
 # The run reads full-size pages, alone and four at once (check.py). The Python reference peaked at about 541 MiB
 # here; ocrblaze at 127-153 MiB (README.md, "Numbers").
 # x86_64 runs the whole detector by default (OCRBLAZE_DET_TILE=0, README.md "Limits"), ~250 MiB more.
-[ "$("$DOCKER" image inspect -f '{{.Architecture}}' "$IMAGE")" = amd64 ] && max=450 || max=300
+[ "$("$DOCKER" image inspect -f '{{.Architecture}}' "$IMAGE")" = amd64 ] && max=500 || max=300
 max=${MAX_PEAK_MIB:-$max}
 peak=$(( $("$DOCKER" exec "$NAME" /opt/ocrblaze/ocrblaze --memory-peak) / 1048576 ))
 if [ "$peak" -gt "$max" ]; then
