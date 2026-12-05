@@ -92,7 +92,7 @@ Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answer
 
 ```toml
 [dependencies]
-ocrblaze = "0.1"
+ocrblaze = "0.2"
 ```
 
 ```rust
