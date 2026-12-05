@@ -1,6 +1,7 @@
 name: CI
 
 # lint: rustfmt, clippy (-D warnings) on both feature sets, and the unit tests, in the Dockerfile's pinned Rust image.
+#   The unit tests load no model, so they build with load-dynamic (the slim image has no libstdc++ to link ORT).
 # image: builds the linux/amd64 image and check.sh's sidecar (no push, no login), then runs check/check.sh, the
 #   contract check (hardened container, no network, fail-closed without a token, memory peak limit).
 # The parity suite (parity/run.sh) takes ~an hour and several GB; it runs by hand (README.md, "How parity is proven").
@@ -33,7 +34,7 @@ jobs:
               cargo fmt --check
               cargo clippy --locked --all-targets --features decode -- -D warnings
               cargo clippy --locked --all-targets --no-default-features --features server,load-dynamic -- -D warnings
-              cargo test --locked --lib --features decode'
+              cargo test --locked --lib --no-default-features --features decode,load-dynamic'
 
   image:
     runs-on: ubuntu-24.04
