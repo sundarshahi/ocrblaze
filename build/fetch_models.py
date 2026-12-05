@@ -102,6 +102,28 @@ EXTRA_SOURCES = {
     }),
 }
 OUT_PINS = {
+    "PP-OCRv5_mobile_rec.keys.txt": "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b",
+    "PP-OCRv5_mobile_rec.onnx": "1205c2e14cc3ecaf7a57fe14736521ded32489603c40d98e36fe4212a70d8be5",
+    "arabic_PP-OCRv5_mobile_rec.keys.txt": "7f92f7dbb9b75a4787a83bfb4f6d14a8ab515525130c9d40a9036f61cf6999e9",
+    "arabic_PP-OCRv5_mobile_rec.onnx": "f31fc20d7437a026e389a264324f344a7ffc677beccb5947f133fe6bf4544d64",
+    "cyrillic_PP-OCRv5_mobile_rec.keys.txt": "db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba",
+    "cyrillic_PP-OCRv5_mobile_rec.onnx": "1b550fc3f208457d7545286c8a33ff1e75c8a006dd4e72f0167a8175c9946d61",
+    "el_PP-OCRv5_mobile_rec.keys.txt": "31defc62c0c3ad3674a82da6192226a2ba98ef4ff014a7045cb88d59f9c3de31",
+    "el_PP-OCRv5_mobile_rec.onnx": "dced5a236100c2142e181bf17a9b4f44ec896819ae6925932865b201b2e38229",
+    "en_PP-OCRv5_mobile_rec.keys.txt": "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6",
+    "en_PP-OCRv5_mobile_rec.onnx": "a3a00067ddacc6e785d3282f0c858ddd284591d2d79bc5aa6cd514e8f6e491bc",
+    "eslav_PP-OCRv5_mobile_rec.keys.txt": "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb",
+    "eslav_PP-OCRv5_mobile_rec.onnx": "984c0413f06b92fa30721ce7a106c54ad4ae2ec77aa1391d39ed07232a45a477",
+    "korean_PP-OCRv5_mobile_rec.keys.txt": "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7",
+    "korean_PP-OCRv5_mobile_rec.onnx": "96c89a0c425b0192ae1f350fa35286cbfe18c761d34cebd4356a1a0c6fad74d1",
+    "latin_PP-OCRv5_mobile_rec.keys.txt": "ccbcc45730b3fbbd9050c5bc74db6a99067141ef1035e3d14889a84a6b9b1aff",
+    "latin_PP-OCRv5_mobile_rec.onnx": "46449fd0606cd07d856744703211ea6826e4642d4c803d91167c53cde01d3b94",
+    "ta_PP-OCRv5_mobile_rec.keys.txt": "85b541352ae18dc6ba6d47152d8bf8adff6b0266e605d2eef2990c1bf466117b",
+    "ta_PP-OCRv5_mobile_rec.onnx": "7280ea858bb666b0a7aba1b29364d3760882486560f9fb693079620509efa762",
+    "te_PP-OCRv5_mobile_rec.keys.txt": "42f83f5d3fdb50778e4fa5b66c58d99a59ab7792151c5e74f34b8ffd7b61c9d6",
+    "te_PP-OCRv5_mobile_rec.onnx": "3d90fa48be5b67d964dffc8b76e5757872cc367d0a7b17df0295413eb7ae509b",
+    "th_PP-OCRv5_mobile_rec.keys.txt": "57f5406f94bb6688fb7077f7be65f08bbd71cecf48c01ea26c522cb5c4836b7a",
+    "th_PP-OCRv5_mobile_rec.onnx": "b3e19902d19c00d106d7c1183271e72a25e9a0c341d2812ccb61052667fbf9b4",
 }
 
 
