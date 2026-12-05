@@ -9,6 +9,7 @@
 #   tiled    the detector in pieces vs the whole model, bit for bit (tiled_probe.py)
 #   server   check/check.py against the server on a mock engine, plus what only a mock can show (server/contract.py)
 #   e2e      the server vs the reference on synthetic pages: every /ocr, /line, /crop, /rotate answer (e2e/compare.py)
+#   cpu      report only: numpy/OpenBLAS under each forced kernel (OPENBLAS_CORETYPE, NPY_DISABLE_CPU_FEATURES)
 #
 # Usage: parity/run.sh [part ...]   (default: all)
 #   MODELS_DIR  the whole detector, its pieces and the recogniser (default parity/data-linux/models):
@@ -117,9 +118,39 @@ part_e2e() {
     "$REF_IMAGE" python -I /p/compare.py /r/ocrblaze /r/models "${PAGES:-40}" "$SEED"
 }
 
+part_cpu() {  # what numpy and OpenBLAS do under every kernel they can be forced into on this CPU (report only)
+  data cpu
+  local cores envs=() e
+  if [ "$(uname -m)" = x86_64 ]; then
+    cores="Prescott Nehalem Sandybridge Haswell Zen SkylakeX Cooperlake SapphireRapids"
+    envs=("NPY_DISABLE_CPU_FEATURES=AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR"
+          "NPY_DISABLE_CPU_FEATURES=AVX2 FMA3 AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR")
+  else
+    cores="ARMV8 CORTEXA57 CORTEXA72 NEOVERSEN1 NEOVERSEV1 NEOVERSEN2 THUNDERX2T99 VORTEX ARMV8SVE A64FX"
+  fi
+  run -v "$P/cpu:/p" "$REF_IMAGE" python -I /p/probe.py default /p/data/0-default.json
+  for e in $cores; do
+    run -e OPENBLAS_CORETYPE=$e -v "$P/cpu:/p" "$REF_IMAGE" python -I /p/probe.py "core $e" "/p/data/1-$e.json" || echo "core $e: failed"
+  done
+  local i=0
+  for e in "${envs[@]}"; do
+    i=$((i + 1))
+    run -e "$e" -v "$P/cpu:/p" "$REF_IMAGE" python -I /p/probe.py "${e%%=*} #$i" "/p/data/2-npy$i.json" || echo "npy $i: failed"
+  done
+  (cd "$C" && "${BG[@]}" cargo test --release -j 2 --test cpu_probe -- --nocapture 2>&1) | grep PROBE
+}
+
+# Every part runs even after one fails, so a run shows every difference; the run fails if any part did.
 parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(py cvimg cvgeom decode tiled server e2e)
+failed=()
 for part in "${parts[@]}"; do
   echo "== $part"
-  "part_$part"
-  [ "${KEEP_DATA:-}" = 1 ] || rm -rf "$P/$part/data"
+  set +e; (set -e; "part_$part"); rc=$?; set -e   # not under `if`: errexit must stay on inside the part
+  if [ $rc -eq 0 ]; then
+    [ "${KEEP_DATA:-}" = 1 ] || [ "$part" = cpu ] || rm -rf "$P/$part/data"
+  else
+    failed+=("$part")
+  fi
 done
+[ ${#failed[@]} -eq 0 ] || { echo "== FAILED: ${failed[*]}"; exit 1; }
+echo "== all passed: ${parts[*]}"

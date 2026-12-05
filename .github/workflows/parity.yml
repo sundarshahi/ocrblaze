@@ -9,6 +9,9 @@ on:
       models:
         description: release tag to take the model files from
         default: v0.1.0
+      parts:
+        description: parity/run.sh parts (cpu = report of each forced numpy/OpenBLAS kernel)
+        default: py cvimg cvgeom decode tiled server e2e cpu
 
 permissions:
   contents: read
@@ -33,7 +36,17 @@ jobs:
           mkdir -p parity/data-linux/models
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir parity/data-linux/models
           build/release-models.sh parity/data-linux/models "$TAG" | head -n -4
-      - name: parity/run.sh (py cvimg cvgeom decode tiled server e2e)
+      - name: parity/run.sh
+        env:
+          PARTS: ${{ inputs.parts }}
         run: |
           uname -m; nproc; grep -m1 -E 'model name|CPU part' /proc/cpuinfo || true
-          parity/run.sh
+          parity/run.sh $PARTS
+      - name: Keep the cpu report data
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: cpu-${{ matrix.runner }}
+          path: parity/cpu/data/
+          if-no-files-found: ignore
+          retention-days: 14
