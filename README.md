@@ -163,7 +163,7 @@ run.
 `check/check.sh` is the contract check for the image. It runs the image hardened (read-only, no capabilities,
 non-root, 1 GiB) in three ways: with no network at all, on a published port with a check that nothing connects
 out, and with no token (fail closed). It also fails if any recognised text reaches the log, or if the memory peak
-passes 300 MiB. CI runs it on every pull request and every push to main.
+passes 300 MiB (450 MiB on x86_64, which runs the whole detector). CI runs it on every pull request and every push to main.
 
 ## Limits
 

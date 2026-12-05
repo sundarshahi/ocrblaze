@@ -94,7 +94,6 @@ def main(out):
             bad.append(name)
     if bad:
         sys.exit(f"checksum mismatch for {', '.join(bad)}")
-    os.remove(os.path.join(out, DET))  # the service runs the pieces only
     print("detector pieces ok:", ", ".join(sorted(OUTPUTS)))
 
 

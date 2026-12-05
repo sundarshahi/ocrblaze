@@ -13,6 +13,7 @@ Exact on every CPU the reference runs on, not only on arm64.
 - Parity: a `cpu` part forcing the reference into each argsort and sdot kernel; a Recognisers workflow proving the
   11 other official PP-OCRv5 mobile recognisers (all pinned in `build/fetch_models.py`, built with `RECS=...`);
   every part runs even after one fails.
+- The image keeps the whole detector beside its pieces (4.5 MB). The contract check allows 450 MiB on x86_64.
 - Models unchanged: the v0.1.0 model release still applies.
 
 ## 0.1.0 (2026-12-05)
