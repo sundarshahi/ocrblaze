@@ -26,14 +26,15 @@ rnd = random.Random(int(sys.argv[4]) if len(sys.argv) > 4 else 20261205)
 TOKEN = "t" * 48
 RS = 8869
 sys.path.insert(0, "/opt/reference")  # the reference image (parity/reference/Dockerfile)
-from reference import OcrError, Reference  # noqa: E402
+from reference import REC, OcrError, Reference  # noqa: E402
 
 REF = Reference(MODELS)
 
 
 def start():
     env = dict(os.environ, OCRBLAZE_SERVICE_TOKEN=TOKEN, OCRBLAZE_HOST="127.0.0.1", OCRBLAZE_QUEUE_WAIT_S="120",
-               OCRBLAZE_BODY_TIMEOUT_S="60", OCRBLAZE_PORT=str(RS), OCRBLAZE_MODEL_DIR=MODELS)
+               OCRBLAZE_BODY_TIMEOUT_S="60", OCRBLAZE_PORT=str(RS), OCRBLAZE_MODEL_DIR=MODELS,
+               OCRBLAZE_RECOGNIZER=REC)
     proc = subprocess.Popen([RUST], env=env, stderr=subprocess.DEVNULL)
     for _ in range(240):
         try:

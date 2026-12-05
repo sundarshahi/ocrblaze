@@ -29,7 +29,9 @@ ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
 COPY build/requirements-convert.txt build/fetch_models.py build/split_det.py /build/
 RUN pip install --require-hashes --no-deps --only-binary=:all: -r /build/requirements-convert.txt
-RUN python -I /build/fetch_models.py /models && rm -rf /models/src
+# RECS: other PP-OCRv5 mobile recognisers to build as well (names in fetch_models.py's EXTRA_SOURCES)
+ARG RECS=""
+RUN python -I /build/fetch_models.py /models $RECS && rm -rf /models/src
 
 FROM scratch AS models-full
 COPY --from=convert /models/ /

@@ -42,6 +42,68 @@ OUTPUTS = {
     DICT: "09c7440bfc5477e5c41052304b6b185aff8c4a5e8b2b4c23c1c706f6fe1ee9fc",
 }
 
+# The other PP-OCRv5 mobile recognisers, built only when named on the command line (fetch_models.py OUT NAME...;
+# the Dockerfile's RECS build arg). Same pins: source files by commit and SHA-256, outputs by SHA-256 (OUT_PINS).
+EXTRA_SOURCES = {
+    "PP-OCRv5_mobile_rec": ("682f20538d8c086cb2128e5cfac775e6c4904e85", {
+        "inference.json": "24587345250c7332d0fc6f9a44e794d078cdaeb64c302fef906f325619de2569",
+        "inference.pdiparams": "2460da90875937c94db97eba74ae3d9e5d4c4c57c42f1f41531c09a26bcc771a",
+        "inference.yml": "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+    }),
+    "en_PP-OCRv5_mobile_rec": ("267c36e24c331595590fe7bd72bde2436fd286f2", {
+        "inference.json": "fd1b6ec722ea841a72d3ba43e527df1d1066d5d7808e0503ee3eec7265188753",
+        "inference.pdiparams": "3ec8a97ed6cefe8568d3e2ee90bb193299b566a7661aa4fd52d224b96b59f66b",
+        "inference.yml": "27e91d0582f40168aa218303c76e184bc78fa7a5d105aad0cfbad8458b441067",
+    }),
+    "latin_PP-OCRv5_mobile_rec": ("ab2cd5cc5fa6309be2e5acdfe66eca2c2c127d57", {
+        "inference.json": "820b2ee8e5072de5156c3d55124c2b03c82ef278d59f453f857c0789bacb4da1",
+        "inference.pdiparams": "53cdc8b481a7394bb108f96d0fb3432b0a8f392e22c7d18f06dbb2d42b8b25f9",
+        "inference.yml": "0bbe984570f597af3638e50bdf2e8276f3ab26a61966096538b3b0d1849f5c84",
+    }),
+    "eslav_PP-OCRv5_mobile_rec": ("7553801264d3379d8d2e854971989e5e26c22e03", {
+        "inference.json": "3fb6e2e658f5139ff16e35260de8f0577f106a9505c902e1dfc1f4f1d03cc9cb",
+        "inference.pdiparams": "f11057b05d8517868bca505271278973d706600d9dcc184cbcf5c4512091c32b",
+        "inference.yml": "025039bac23eb4a308efcefa4d58eab3af440767815c6ba6938468bf6353ee5a",
+    }),
+    "cyrillic_PP-OCRv5_mobile_rec": ("712d2d65556ccc1ea7b5d2bb232b018838b6a3ab", {
+        "inference.json": "5d90f1bfca52d80c01de176c5238fae2459995a99ff1dbfe5319ab4ed1735df2",
+        "inference.pdiparams": "434dc9fa2a99fa3653e08f8cf793ae56be7dd41c35c4980e6255147cc02bbc80",
+        "inference.yml": "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501",
+    }),
+    "korean_PP-OCRv5_mobile_rec": ("c02ecaf1f22bfd1c618cce154fd19185b47e663a", {
+        "inference.json": "562404e3c590c50c93778d5f0a94df21b47b5ab8f3ea6d47c7f8a7930c3bc844",
+        "inference.pdiparams": "cac3e5f12cf04aaa77f6a5bc704e4e736ef2908476551891d84b41b4e9090462",
+        "inference.yml": "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+    }),
+    "th_PP-OCRv5_mobile_rec": ("9e25080455925d3943f5db885fddc79db6a07ca3", {
+        "inference.json": "b92a9442af5ac6da3c6ba30ce1672d00a2d7a0fbd8068ed543ac6dcb9d5c7764",
+        "inference.pdiparams": "45ec91f2322b58b8d30ba27d18fcfdbb8bf388b918dd978162d2af91e0c66d4b",
+        "inference.yml": "f6ba7fefc38ca1ff398ddafa75d67d16e0b3757c4e6c833adffee98a981766c9",
+    }),
+    "el_PP-OCRv5_mobile_rec": ("b15bcf2467a03a0c079baa4b0347da51e89aaaba", {
+        "inference.json": "7fb97d32c52562deb0a0654e0839acbb54cacc0441a857cc1d66e12892337e41",
+        "inference.pdiparams": "4d69bbb8ed9f84373631d121ab459f8583cd978df813b5fb9b139b7783b05fbd",
+        "inference.yml": "17d85b2fe2d2f24cd4ab07bcbc33e0c126859b956ced36e281dc65e2d0c1f0bf",
+    }),
+    "arabic_PP-OCRv5_mobile_rec": ("33d91636a65dca87f5562cc48860332ae367ee1b", {
+        "inference.json": "d43832804d89c0e18d59f8446a3babd0ef60c44bc335efddac3176caf71d50af",
+        "inference.pdiparams": "4b4271fd1dd89a40b2056e1a42e58de7c0df2fdcf1a97ca9a8916d7ec45f9143",
+        "inference.yml": "21368419e6c016c31db55d316d59e11c128e1913e6e6fe10287084710043d3a6",
+    }),
+    "ta_PP-OCRv5_mobile_rec": ("1bb164dad1d8eb23c7f7a382827e5305b37868d4", {
+        "inference.json": "9f845b15eef3272a47201fa0e411f8e466392b7dcfd705ade2890bf434b70370",
+        "inference.pdiparams": "7e7bb6c9cbcc401aeaceb0cdace485dbfcc15a410f299294e7c3123bbcbc68f0",
+        "inference.yml": "88a28f5a1bb30cabe38a0985cb5e6619fa4f0c7c78e57a08274674228c5219a6",
+    }),
+    "te_PP-OCRv5_mobile_rec": ("151ab3b1c2f2a058f07a944416b92e9eaec6bf36", {
+        "inference.json": "ad866e22872fbc0ee498b2c47d9537bd8f49f125353e43d82a4d173b595e6bfb",
+        "inference.pdiparams": "45967d00d6b4af590221733bf0d93791babc1feb17b98da401dba53d3cf110c9",
+        "inference.yml": "acebbe53f1831bf28ddfed75aedf58225d7aa5d09100c1d5a9140a2a53b137ce",
+    }),
+}
+OUT_PINS = {
+}
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -57,9 +119,12 @@ def check(path, want):
         sys.exit(f"checksum mismatch for {os.path.basename(path)}: got {got}, want {want}")
 
 
-def main(out):
+def main(out, extra):
     src_root = os.path.join(out, "src")
-    for repo, (rev, files) in SOURCES.items():
+    unknown = [r for r in extra if r not in EXTRA_SOURCES]
+    if unknown:
+        sys.exit(f"no pins for {unknown}; known: {sorted(EXTRA_SOURCES)}")
+    for repo, (rev, files) in [*SOURCES.items(), *((r, EXTRA_SOURCES[r]) for r in extra)]:
         d = os.path.join(src_root, repo)
         os.makedirs(d, exist_ok=True)
         for name, want in files.items():
@@ -73,15 +138,23 @@ def main(out):
                         "--params_filename", "inference.pdiparams", "--save_file", os.path.join(out, repo + ".onnx"),
                         "--opset_version", "14", "--optimize_tool", "None"], check=True)
 
-    with open(os.path.join(src_root, REC, "inference.yml"), encoding="utf-8") as f:
-        chars = yaml.safe_load(f)["PostProcess"]["character_dict"]
-    with open(os.path.join(out, DICT), "w", encoding="utf-8") as f:
-        f.write("\n".join(chars) + "\n")
+    outputs = dict(OUTPUTS)
+    for rec in [REC, *extra]:
+        with open(os.path.join(src_root, rec, "inference.yml"), encoding="utf-8") as f:
+            chars = yaml.safe_load(f)["PostProcess"]["character_dict"]
+        with open(os.path.join(out, rec + ".keys.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(chars) + "\n")
+        if rec != REC:
+            for name in (rec + ".onnx", rec + ".keys.txt"):
+                outputs[name] = OUT_PINS.get(name)
 
-    for name, want in OUTPUTS.items():
+    unpinned = [f"{n} {sha256(os.path.join(out, n))}" for n, w in outputs.items() if w is None]
+    if unpinned:  # a recogniser added to EXTRA_SOURCES: print what to pin, and stop
+        sys.exit("pin these in OUT_PINS:\n" + "\n".join(unpinned))
+    for name, want in outputs.items():
         check(os.path.join(out, name), want)
-    print("models ok:", ", ".join(sorted(OUTPUTS)))
+    print("models ok:", ", ".join(sorted(outputs)))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2:])

@@ -16,7 +16,7 @@ from PIL import Image, ImageOps
 from io import BytesIO
 
 MODEL_ID = "pp-ocrv5-mobile-devanagari"
-DET, REC = "PP-OCRv5_mobile_det", "devanagari_PP-OCRv5_mobile_rec"
+DET, REC = "PP-OCRv5_mobile_det", os.environ.get("REC") or "devanagari_PP-OCRv5_mobile_rec"
 MAX_SIDE = 2000
 MAX_PIXELS = 4_500_000
 CROP_MAX_WIDTH, CROP_PAD_MIN, LINE_PAD = 640, 4, 0.25

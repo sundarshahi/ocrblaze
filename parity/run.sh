@@ -15,6 +15,7 @@
 #   MODELS_DIR  the whole detector, its pieces and the recogniser (default parity/data-linux/models):
 #               docker build --target models --output type=local,dest=parity/data-linux/models .
 #   DOCKER=<docker-compatible CLI>, REF_IMAGE (default ocrblaze-reference, built if missing), SEED, PAGES.
+#   REC         e2e with another PP-OCRv5 recogniser in MODELS_DIR (default devanagari_PP-OCRv5_mobile_rec)
 # Generated data goes to parity/<part>/data (gitignored; up to ~550 MB a part) and is deleted once the part passes,
 # unless KEEP_DATA=1.
 set -euo pipefail
@@ -40,7 +41,8 @@ test_() {  # fails the part if a test fails, or skips for want of its data
   ! echo "$out" | grep -q SKIP
 }
 models() {
-  for f in PP-OCRv5_mobile_det.onnx det_tc.onnx devanagari_PP-OCRv5_mobile_rec.onnx devanagari_PP-OCRv5_mobile_rec.keys.txt; do
+  local r=${REC:-devanagari_PP-OCRv5_mobile_rec}
+  for f in PP-OCRv5_mobile_det.onnx det_tc.onnx $r.onnx $r.keys.txt; do
     [ -f "$MODELS_DIR/$f" ] || { echo "MODELS_DIR ($MODELS_DIR) has no $f; see the usage at the top"; exit 1; }
   done
 }
@@ -117,7 +119,7 @@ part_e2e() {
   [ -x "$P/data-linux/target/release/ocrblaze" ] || linux_build
   models
   run --memory 3g --cpus 2 -v "$P/data-linux/target/release/ocrblaze:/r/ocrblaze:ro" \
-    -v "$MODELS_DIR:/r/models:ro" -v "$P/e2e:/p:ro" -e OCRBLAZE_IMAGE_LIBS=$SITE/pillow.libs \
+    -v "$MODELS_DIR:/r/models:ro" -v "$P/e2e:/p:ro" -e OCRBLAZE_IMAGE_LIBS=$SITE/pillow.libs -e REC="${REC:-}" \
     -e ORT_DYLIB_PATH=$SITE/onnxruntime/capi/libonnxruntime.so.1.31.1 \
     "$REF_IMAGE" python -I /p/compare.py /r/ocrblaze /r/models "${PAGES:-40}" "$SEED"
 }
