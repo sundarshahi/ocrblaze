@@ -9,7 +9,7 @@ It comes as:
 - **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
 - a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
 
-Status: 0.1.0, not yet released (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
+Status: 0.1.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
 
 An independent project: not affiliated with or endorsed by PaddlePaddle or Baidu. It runs their published
 PP-OCRv5 models (Apache-2.0), converted to ONNX.
@@ -91,7 +91,7 @@ Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answer
 
 ```toml
 [dependencies]
-ocrblaze = { git = "https://github.com/sundarshahi/ocrblaze" }   # not on crates.io yet
+ocrblaze = "0.1"
 ```
 
 ```rust
