@@ -1,0 +1,184 @@
+# ocrblaze
+
+PaddleOCR (PP-OCRv5 mobile) in Rust: text detection and recognition on ONNX Runtime. On the same models and settings
+it gives **the same lines, boxes and scores as RapidOCR 3.10 in Python**, and that is tested exactly, not
+approximately. There is no Python, OpenCV, numpy or Pillow at run time.
+
+It comes as:
+- a **library crate** (`Ocr::new(Config)`, `read`, `read_line`);
+- **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
+- a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
+
+Status: 0.1.0, not yet released (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
+
+An independent project: not affiliated with or endorsed by PaddlePaddle or Baidu. It runs their published
+PP-OCRv5 models (Apache-2.0), converted to ONNX.
+
+## Numbers
+
+| | Python (RapidOCR 3.10) | ocrblaze |
+|---|---|---|
+| Memory peak, contract check (`check/check.sh` run 1: full-size pages, alone and 4 at once; cgroup peak) | 541 MiB¹ | 127–153 MiB² |
+| Memory after the check | | 63 MiB² |
+| Time per page | | same as Python within noise¹ |
+| Answers identical to the reference (40 generated pages: every `/ocr`, `/line`, `/crop`, `/rotate`) | n/a | 216 / 216 |
+
+¹ Measured on the Python HTTP service this server was ported from (RapidOCR 3.10, same models and settings), on
+the same check. That service is not public, and `parity/reference` is a library rather than a server, so these two
+figures cannot be reproduced from this repository.
+² linux/arm64 in a 2-CPU VM, this repository's image, 2026-12-05 (`check/check.sh`, which fails the build above
+300 MiB). The cgroup peak also counts 30–45 MiB of library and model files cached on a cold start, so it moves
+between runs.
+
+The speed is the same because nearly all the time goes to the two ONNX models, which both run on the same ONNX
+Runtime: of about 1 s for a 900×1300 receipt, the detector takes ~340 ms, the recogniser ~600 ms and everything
+else ~45 ms, and two threads already run the models 1.66× faster than one. The gain is memory (the detector runs in tiles, `src/tiled.rs`) and a much smaller image with no Python.
+The page time is the same as Python's, not better.
+
+## Quick start: server (Docker)
+
+```sh
+docker build -t ocrblaze .                      # fetches and converts the models, pinned by SHA-256
+TOKEN=$(openssl rand -hex 32)
+docker run -d --name ocr --read-only --cap-drop ALL -p 127.0.0.1:8868:8868 \
+  -e OCRBLAZE_SERVICE_TOKEN="$TOKEN" ocrblaze
+curl -s localhost:8868/health                     # {"status": "ready"}
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: image/jpeg" --data-binary @page.jpg localhost:8868/ocr
+```
+
+Without a token of at least 32 characters the server **fails closed**: `/health` answers 503 and every other call
+is refused.
+
+| Route | Query | Answer |
+|---|---|---|
+| `GET /health` | | `{"status": "ready"}` (200), or 503 with no token configured |
+| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise) | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}` |
+| `POST /line` | `box=x0,y0,x1,y1` | `{"text", "score", "model"}`: the recogniser alone on that box (padded by a quarter of its height) |
+| `POST /crop` | `box=x0,y0,x1,y1` (repeat `box=` for several), `redact=x0,y0,x1,y1;...` (optional) | one box: a PNG; several: `{"crops": [base64 PNG, ...]}`. Padded by an eighth of the box height, at most 640 px wide; redacted areas black |
+| `POST /rotate` | `rotate=90\|180\|270` | the page turned, as a JPEG (quality 92) |
+
+The body is the image: `image/jpeg`, `image/png` or `image/webp`, at most 4 MiB and 4.5 megapixels. EXIF orientation
+is applied and the long side is capped at 2000 px. Errors are JSON `{"error": "<code>"}`. For example: 401
+`unauthorized`, 413 `too_large`, 415 `unsupported_type` / `type_mismatch`, 400 `bad_image` / `bad_dimensions` /
+`bad_rotate` / `bad_geometry`, 503 `busy` / `not_configured`. Each request writes one JSON log line to stderr with no page text.
+
+Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answers 200; the image's HEALTHCHECK),
+`--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines), `--memory-peak`.
+
+### Settings (environment)
+
+| Variable | Default | |
+|---|---|---|
+| `OCRBLAZE_SERVICE_TOKEN` | none | Bearer token, 32+ characters. Unset or short: fail closed |
+| `OCRBLAZE_HOST` / `OCRBLAZE_PORT` | `127.0.0.1` / `8868` | the image sets `0.0.0.0` |
+| `OCRBLAZE_MODEL_DIR` | `/opt/ocrblaze/models` | detector pieces, recogniser and its `.keys.txt` |
+| `OCRBLAZE_RECOGNIZER` | `devanagari_PP-OCRv5_mobile_rec` | file name stem of the recogniser in the models dir |
+| `OCRBLAZE_MODEL_ID` | `pp-ocrv5-mobile-devanagari` | the `model` field of every answer |
+| `OCRBLAZE_IMAGE_LIBS` | `/opt/ocrblaze/image-libs` | dir with Pillow 13.0.0's libjpeg-turbo and libwebp builds |
+| `OCRBLAZE_THREADS` | `2` | ONNX Runtime intra-op threads, in one pool all 12 model sessions share |
+| `OCRBLAZE_DET_TILE` | `384` | detector tile size (px); smaller uses less memory, same answers |
+| `OCRBLAZE_DET_MAX_SIDE` | `0` (off) | cap the detector's input side; changes the answers |
+| `OCRBLAZE_MAX_SIDE` | `2000` | long side a page is scaled down to (INTER_AREA) |
+| `OCRBLAZE_MAX_PIXELS` | `4500000` | larger pages: 400 `bad_dimensions`, refused before decoding |
+| `OCRBLAZE_MAX_BYTES` | `4194304` | larger bodies: 413 |
+| `OCRBLAZE_MAX_PENDING` / `OCRBLAZE_CROP_MAX_PENDING` | `4` / `4` | requests queued for the engine / for crops; more: 503 `busy` |
+| `OCRBLAZE_MAX_CONNECTIONS` | `16` | open connections; more: 503 `busy` |
+| `OCRBLAZE_QUEUE_WAIT_S` | `15` | longest wait in the queue before 503 `busy` |
+| `OCRBLAZE_HEADER_TIMEOUT_S` / `OCRBLAZE_BODY_TIMEOUT_S` / `OCRBLAZE_IO_TIMEOUT_S` | `5` / `5` / `10` | slow clients are closed |
+| `ORT_DYLIB_PATH` | | ONNX Runtime library (`load-dynamic` builds; the image sets it) |
+
+## Quick start: library
+
+```toml
+[dependencies]
+ocrblaze = { git = "https://github.com/sundarshahi/ocrblaze" }   # not on crates.io yet
+```
+
+```rust
+use ocrblaze::{Config, Image, Ocr};
+
+let mut ocr = Ocr::new(Config::new("models"))?;
+let page = Image::new(width, height, rgb_bytes).expect("width * height * 3 bytes");
+for line in ocr.read(&page)? {
+    println!("{} {:.4} {:?}", line.text, line.score, line.bbox);
+}
+let (text, score) = ocr.read_line(&one_line_image)?;
+```
+
+`cargo run --release --example read -- models page.ppm` reads a binary PPM (`convert page.png page.ppm`).
+
+**Models.** The models directory needs the detector cut into 11 pieces (`det_s1`, `det_s2`, `det_t3`, `det_se3`,
+`det_u3`, `det_sex3`, `det_ta`, `det_sea`, `det_tb`, `det_sebw`, `det_tc` `.onnx`) and a recogniser with its character list. Get them either from the release
+assets (each file is checked against `SHA256SUMS`) or by building them yourself:
+
+```sh
+docker build --target models --output type=local,dest=models .
+```
+
+`build/fetch_models.py` downloads the official PaddlePaddle models from Hugging Face at pinned commits, checks their
+SHA-256, and converts them with paddle2onnx. `build/split_det.py` cuts the detector, and every output is checked
+against a pinned SHA-256 too.
+
+**Features.**
+
+| Feature | |
+|---|---|
+| `download-binaries` (default) | links ONNX Runtime 1.31.0 prebuilt by `ort` (downloaded at build time) |
+| `load-dynamic` | loads ONNX Runtime at run time from `ORT_DYLIB_PATH`. The image uses 1.31.1 |
+| `decode` | Pillow-exact JPEG/PNG/WebP decoding (`dlopen`s Pillow's libjpeg-turbo/libwebp builds) |
+| `server` | the `ocrblaze` binary (`--no-default-features --features server,load-dynamic`) |
+
+**Parity is proven only on ONNX Runtime 1.31.1** (`load-dynamic`, as in the image). `download-binaries` gives
+1.31.0, which is expected to give the same answers but is not proven.
+
+## How parity is proven
+
+`parity/run.sh` runs the Python reference in its own image (`parity/reference`: RapidOCR 3.10, ONNX Runtime 1.31.1,
+Pillow 13.0.0, OpenCV 4.10, numpy 2.3.5, shapely 2.2, pyclipper 1.4, all hash-pinned; containers run with no
+network). It records what each step returns and compares the Rust code with it **exactly**: equal bytes, not a
+tolerance.
+
+| Part | What is compared | Result (this repo, 2026-12-05, linux/arm64) |
+|---|---|---|
+| `py` | Python's `round`, numpy's `round`/`mean`/`argsort`, `str.isspace` | 138,648 cases, plus `isspace` over all of Unicode: identical |
+| `cvimg` | OpenCV resize (linear, area), perspective transform and warp, RapidOCR's crop | 29,420 cases: all exact |
+| `cvgeom` | detector post-processing: contours, minAreaRect, fillPoly, Shapely, pyclipper; synthetic and real detector maps | 34,000 unit cases, 8,000 Clipper offsets, 2,504 synthetic and 51 real detector maps (2,119 boxes): all exact |
+| `decode` | Pillow decode, EXIF transpose, RGB conversion; OpenCV JPEG q92 and PNG encoding | 274 files: identical pixels or the same refusal; JPEG same bytes, PNG same pixels |
+| `tiled` | the detector in tiles against the whole model, bit for bit | specimen page, tiles of 384, 512 and 256: bit-identical |
+| `server` | `check/check.py` and the HTTP contract against the server on a mock engine | parts 1 and 3: all pass; part 2 skipped (see below) |
+| `e2e` | the server against the reference on generated pages: every `/ocr`, `/line`, `/crop`, `/rotate` answer | 40 pages, 216 / 216 answers identical |
+
+```sh
+docker build --target models --output type=local,dest=parity/data-linux/models .
+parity/run.sh            # or: parity/run.sh e2e decode   (DOCKER=, MODELS_DIR=, PAGES=, SEED=)
+```
+
+The server's HTTP behaviour (bytes on the wire, limits, timeouts, log lines) was first ported from a Python
+service and compared with it byte for byte. That service is not public. `parity/server/contract.py` part 2 runs
+that comparison only when `OCRBLAZE_REF_SERVER` points at it, and otherwise prints SKIP. Parts 1 and 3 always
+run.
+
+`check/check.sh` is the contract check for the image. It runs the image hardened (read-only, no capabilities,
+non-root, 1 GiB) in three ways: with no network at all, on a published port with a check that nothing connects
+out, and with no token (fail closed). It also fails if any recognised text reaches the log, or if the memory peak
+passes 300 MiB. CI runs it on every pull request and every push to main.
+
+## Limits
+
+- **Detector:** PP-OCRv5 *mobile* only. The tiled detector (`build/split_det.py`) is cut from that exact model by
+  tensor name; another detector needs a new split, and its own parity run.
+- **Recognisers:** `devanagari_PP-OCRv5_mobile_rec` is proven. Other PP-OCRv5 mobile recognisers (latin, en,
+  cyrillic, ...) use the same code path and are expected to work, but no parity run covers them.
+- **Platforms:** parity is proven on linux/arm64. The amd64 image passes the contract check in CI, but the
+  parity suite has not been run on amd64. The library builds on macOS (`download-binaries`); the server is Unix only.
+- **OpenBLAS norm:** the crop size RapidOCR takes from `np.linalg.norm` on float32 points depends on OpenBLAS's
+  `sdot` kernel (on arm64: sequential accumulation with FMA, reproduced in `src/cvimg.rs`). A numpy linked to
+  another BLAS, or on another CPU kernel, may size a crop differently by a pixel in rare cases.
+- **Decode:** the server decodes exactly as Pillow 13.0.0 does, by loading the libjpeg-turbo/libwebp builds that
+  Pillow's wheel bundles (`OCRBLAZE_IMAGE_LIBS`). Other builds of those libraries may differ in the last bit.
+- **Text direction:** the angle classifier is off (as in the reference). Upright pages, or use `?rotate=`.
+
+## Licence
+
+Apache-2.0. The software this project reproduces, and its licences, are listed in NOTICE. Clipper is under the Boost
+licence (notice in `src/cvgeom/clipper.rs`).

@@ -1,0 +1,60 @@
+[package]
+name = "ocrblaze"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "PaddleOCR (PP-OCRv5) text detection and recognition in Rust, with the same readings as RapidOCR in Python, in less memory"
+repository = "https://github.com/sundarshahi/ocrblaze"
+readme = "README.md"
+keywords = ["ocr", "paddleocr", "onnx", "text-recognition", "devanagari"]
+categories = ["computer-vision", "text-processing"]
+include = ["/src/**", "/build.rs", "/examples/*.rs", "/tests/**/*.rs", "/LICENSE", "/NOTICE", "/README.md", "/CHANGELOG.md"]
+
+[features]
+default = ["download-binaries"]
+# ONNX Runtime prebuilt by the `ort` crate (1.31.0), linked in: nothing to install.
+download-binaries = ["ort/download-binaries", "ort/tls-rustls", "ort/copy-dylibs"]
+# Load libonnxruntime at run time from ORT_DYLIB_PATH. The Docker image uses this with ONNX Runtime 1.31.1, the
+# version every parity result was measured on.
+load-dynamic = ["ort/load-dynamic"]
+# Decode JPEG/PNG/WebP exactly as Pillow 13.0.0 does, through the libjpeg-turbo and libwebp builds Pillow ships
+# (loaded at run time from OCRBLAZE_IMAGE_LIBS). Needs a C compiler.
+decode = ["dep:miniz_oxide", "dep:cc"]
+# The HTTP server (src/main.rs).
+server = ["decode", "dep:libc"]
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.8", optional = true }
+libc = { version = "0.2", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] } # parity data only; exact float parsing
+
+[[bin]]
+name = "ocrblaze"
+path = "src/main.rs"
+doc = false
+required-features = ["server"]
+
+[[example]]
+name = "mock"
+required-features = ["server"]
+
+[[example]]
+name = "read"
+
+[[test]]
+name = "decode_parity"
+required-features = ["decode"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.test]
+opt-level = 3

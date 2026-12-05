@@ -1,0 +1,31 @@
+{
+ "source": "check/specimen_receipt.png (a generated page, made-up text)",
+ "run": "RapidOCR 3.10 with the same models and settings (parity/reference/reference.py), detector at full resolution",
+ "lines": [
+  "नमुना पेट्रोल पम्प",
+  "Namuna Petrol Pump",
+  "Okhaldhunga, Nepal Ph: 01-4301707",
+  "PAN/VAT NO:",
+  "648338014",
+  "Abbreviated Tax Invoice",
+  "Bill No: 6645",
+  "Date: 2025-10-02",
+  "Buyer:",
+  "KRISHNA PRASAD LIMBU",
+  "Particulars",
+  "Qty",
+  "Rate",
+  "Amount",
+  "Petrol (Ltr)",
+  "5",
+  "178.00",
+  "890.00",
+  "Sub Total",
+  "890.00",
+  "VAT 13%",
+  "115.70",
+  "Grand Total",
+  "1,005.70",
+  "धन्यवाद ! Thank you"
+ ]
+}

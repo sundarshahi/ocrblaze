@@ -1,0 +1,286 @@
+"""Contract checks for the OCR service, run against a running container (check.sh starts it). Synthetic specimen
+only (check/specimen_receipt.png: a generated page, made-up text); never a real document.
+
+Usage: OCRBLAZE_CHECK_TOKEN=... python3 -I check.py http://127.0.0.1:18869            # a container with that token
+       python3 -I check.py http://127.0.0.1:18869 --no-token                       # a container with no token
+Stdlib only; the webp and downscale checks also need Pillow and are skipped without it. The token is never printed.
+"""
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
+from collections import Counter
+from io import BytesIO
+from urllib.parse import urlsplit
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BASE = sys.argv[1].rstrip("/")
+NO_TOKEN = "--no-token" in sys.argv[2:]
+TOKEN = os.environ.get("OCRBLAZE_CHECK_TOKEN", "")
+MODEL = "pp-ocrv5-mobile-devanagari"
+MAX_CONNECTIONS, HEADER_TIMEOUT = 16, 5  # the service's defaults
+fails = []
+
+
+def call(method, path, body=None, ctype=None, token=None, auth=None):
+    req = urllib.request.Request(BASE + path, data=body, method=method)
+    if ctype:
+        req.add_header("Content-Type", ctype)
+    if auth is not None:
+        req.add_header("Authorization", auth)
+    elif token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            if r.headers.get("Content-Type") == "image/jpeg":  # /rotate's page
+                return r.status, r.read()
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+    except (ConnectionResetError, BrokenPipeError, urllib.error.URLError) as e:
+        return None, {"error": type(e).__name__}
+
+
+def call_raw(path, body, ctype, token=None):
+    """POST returning (status, content type, raw bytes): /crop answers a PNG, not JSON."""
+    req = urllib.request.Request(BASE + path, data=body, method="POST")
+    req.add_header("Content-Type", ctype)
+    if token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, r.headers.get("Content-Type"), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type"), e.read()
+
+
+def png_size(data):
+    return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else None
+
+
+def expect(name, got, want):
+    ok = got == want
+    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}" + ("" if ok else f" (want {want})"))
+    if not ok:
+        fails.append(name)
+
+
+def png_header_only(w, h):
+    """A tiny PNG that claims a huge size: must be refused before decoding."""
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b"")
+
+
+png = open(os.path.join(HERE, "specimen_receipt.png"), "rb").read()
+
+if NO_TOKEN:
+    # Fail closed: no token configured means not ready and every /ocr call refused, whatever is presented.
+    expect("health not ready without a token", call("GET", "/health"), (503, {"status": "not_ready"}))
+    expect("ocr refused without a configured token", call("POST", "/ocr", png, "image/png", token="x" * 64),
+           (503, {"error": "not_configured"}))
+    expect("ocr refused with no header either", call("POST", "/ocr", png, "image/png")[0], 503)
+    expect("crop refused without a configured token", call("POST", "/crop?box=1,1,50,50", png, "image/png", token="x" * 64),
+           (503, {"error": "not_configured"}))
+    expect("rotate refused without a configured token", call("POST", "/rotate?rotate=90", png, "image/png", token="x" * 64),
+           (503, {"error": "not_configured"}))
+else:
+    if len(TOKEN) < 32:
+        sys.exit("set OCRBLAZE_CHECK_TOKEN (32+ characters) to the container's OCRBLAZE_SERVICE_TOKEN")
+    s, b = call("GET", "/health")
+    expect("health", (s, b), (200, {"status": "ready"}))
+
+    # Token refusal, before the body is read or the path is looked up.
+    expect("no token", call("POST", "/ocr", png, "image/png"), (401, {"error": "unauthorized"}))
+    expect("wrong token", call("POST", "/ocr", png, "image/png", token=TOKEN[:-1] + ("A" if TOKEN[-1] != "A" else "B")),
+           (401, {"error": "unauthorized"}))
+    expect("wrong scheme", call("POST", "/ocr", png, "image/png", auth=f"Basic {TOKEN}")[0], 401)
+    expect("unknown path needs the token too", call("GET", "/nope")[0], 401)
+    expect("unknown path", call("GET", "/nope", token=TOKEN), (404, {"error": "not_found"}))
+    expect("GET /ocr", call("GET", "/ocr", token=TOKEN)[0], 404)
+
+    # The specimen page: contract shape, and parity with the Python reference's reading of it.
+    want = json.load(open(os.path.join(HERE, "specimen_receipt.expected.json"), encoding="utf-8"))["lines"]
+    lat = []
+    for i in range(3):
+        s, b = call("POST", "/ocr", png, "image/png", token=TOKEN)
+        if s != 200:
+            expect("specimen page", s, 200)
+            break
+        lat.append(b["latency_ms"])
+    if s == 200:
+        expect("specimen model", b["model"], MODEL)
+        expect("specimen size", (b["width"], b["height"]), (900, 1300))
+        shape = all(set(line) == {"text", "box", "score"} and len(line["box"]) == 4 and 0 <= line["score"] <= 1
+                    for line in b["lines"])
+        expect("specimen line shape", shape, True)
+        got = [line["text"] for line in b["lines"]]
+        same = sum((Counter(got) & Counter(want)).values())  # a multiset: "890.00" is printed twice
+        print(f"     parity: {same}/{len(want)} reference lines reproduced exactly; latency ms {sorted(lat)}")
+        if same / len(want) < 0.95:
+            fails.append("parity")
+
+    # Quarter turns: /rotate turns the page clockwise and re-encodes it from its pixels (no metadata); /ocr?rotate=
+    # reads it turned. The specimen turned a quarter clockwise, read back with rotate=270, matches the reference lines.
+    s, turned = call("POST", "/rotate?rotate=90", png, "image/png", token=TOKEN)
+    expect("rotate answers a JPEG", (s, isinstance(turned, bytes) and turned[:2] == b"\xff\xd8"), (200, True))
+    if s == 200:
+        s, b = call("POST", "/ocr?rotate=270", turned, "image/jpeg", token=TOKEN)
+        expect("turned page read upright: size", (s, b.get("width"), b.get("height")), (200, 900, 1300))
+        same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
+        print(f"     rotate parity: {same}/{len(want)} reference lines reproduced exactly")
+        if same / len(want) < 0.9:
+            fails.append("rotate parity")
+        s, back = call("POST", "/rotate?rotate=270", turned, "image/jpeg", token=TOKEN)
+        s, b = call("POST", "/ocr", back, "image/jpeg", token=TOKEN) if s == 200 else (s, {})
+        expect("rotate there and back: upright size", (s, b.get("width"), b.get("height")), (200, 900, 1300))
+        # Upside down (a page scanned upside down) and read back upright.
+        s, flipped = call("POST", "/rotate?rotate=180", png, "image/png", token=TOKEN)
+        s, b = call("POST", "/ocr?rotate=180", flipped, "image/jpeg", token=TOKEN) if s == 200 else (s, {})
+        expect("upside down read back upright: size", (s, b.get("width"), b.get("height")), (200, 900, 1300))
+        same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
+        if same / len(want) < 0.9:
+            fails.append("upside-down parity")
+    for path in ("/rotate", "/rotate?rotate=135", "/ocr?rotate=45", "/ocr?rotate=90&x=1", "/ocr?angle=90"):
+        expect(f"bad rotation {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_rotate"}))
+    expect("rotate needs the token", call("POST", "/rotate?rotate=90", png, "image/png"), (401, {"error": "unauthorized"}))
+    expect("rotate over 4 MB refused", call("POST", "/rotate?rotate=90", b"\x00" * (4 * 1024 * 1024 + 1), "image/png",
+                                            token=TOKEN), (413, {"error": "too_large"}))
+
+    try:
+        from PIL import Image
+    except ImportError:
+        print("skip webp and downscale checks (no Pillow here)")
+    else:
+        img = Image.open(BytesIO(png)).convert("RGB")
+        buf = BytesIO()
+        img.save(buf, "WEBP", quality=90)
+        s, b = call("POST", "/ocr", buf.getvalue(), "image/webp", token=TOKEN)
+        expect("webp accepted", (s, b.get("model")), (200, MODEL))
+        buf = BytesIO()
+        img.save(buf, "MPO", save_all=True, append_images=[img.copy()], quality=85)  # a phone's multi-picture JPEG
+        s, b = call("POST", "/ocr", buf.getvalue(), "image/jpeg", token=TOKEN)
+        expect("MPO accepted as image/jpeg", (s, b.get("model")), (200, MODEL))
+        buf = BytesIO()
+        img.resize((1400, 3200)).save(buf, "JPEG", quality=70)  # 4.48 MP, long side over 2000
+        s, b = call("POST", "/ocr", buf.getvalue(), "image/jpeg", token=TOKEN)
+        expect("long side capped at 2000", (s, max(b.get("width", 0), b.get("height", 0))), (200, 2000))
+        buf = BytesIO()
+        exif = Image.Exif()
+        exif[0x010F] = "check-camera"  # Make; a phone writes GPS beside it
+        img.save(buf, "JPEG", quality=85, exif=exif)
+        s, b = call("POST", "/rotate?rotate=90", buf.getvalue(), "image/jpeg", token=TOKEN)
+        expect("rotate drops the photo's EXIF", (s, b"Exif\x00" in b, b"check-camera" in b), (200, False, False))
+        buf = BytesIO()
+        img.resize((img.width * 3, img.height * 3)).save(buf, "JPEG", quality=70)  # 10.5 MP
+        s, b = call("POST", "/ocr", buf.getvalue(), "image/jpeg", token=TOKEN)
+        expect("over 4.5 MP refused before decoding", (s, b), (400, {"error": "bad_dimensions"}))
+
+        # Memory: a full-size page twice (the second read of a size used to peak higher), then
+        # four at once, the most the service queues. check.sh fails the run if the container's peak passes its limit.
+        # On a slow machine the last of the four may wait past OCRBLAZE_QUEUE_WAIT_S and be answered busy; that is fine.
+        buf = BytesIO()
+        img.resize((2000, 1400)).save(buf, "PNG")
+        full = buf.getvalue()
+        expect("full-size page, twice", [call("POST", "/ocr", full, "image/png", token=TOKEN)[0] for _ in range(2)],
+               [200, 200])
+        got = []
+        burst = [threading.Thread(target=lambda: got.append(call("POST", "/ocr", full, "image/png", token=TOKEN)[0]))
+                 for _ in range(4)]
+        for t in burst:
+            t.start()
+        for t in burst:
+            t.join()
+        expect("full-size pages, four at once: at least two read, the rest busy",
+               (got.count(200) >= 2, got.count(200) + got.count(503)), (True, 4))
+
+    # Crops: the padded box (4 px or an eighth of its height), redact boxes black, 640 px at most.
+    expect("crop: no token", call("POST", "/crop?box=100,100,400,160", png, "image/png")[0], 401)
+    s, ctype, data = call_raw("/crop?box=100,100,400,160&redact=150,110,250,150", png, "image/png", token=TOKEN)
+    expect("crop: a PNG of the padded box", (s, ctype, png_size(data)), (200, "image/png", (314, 74)))
+    s, _, wide = call_raw("/crop?box=0,0,900,100", png, "image/png", token=TOKEN)
+    expect("crop: at most 640 px wide", (s, (png_size(wide) or (0,))[0]), (200, 640))
+    s, b = call("POST", "/crop?box=100,100,400,160&box=0,0,900,100&redact=150,110,250,150", png, "image/png", token=TOKEN)
+    expect("crop: several boxes from one decode, in order", (s, [png_size(base64.b64decode(c)) for c in b.get("crops", [])]),
+           (200, [(314, 74), png_size(wide)]))
+    expect("crop: at most 16 boxes", call("POST", "/crop?" + "&".join(["box=1,1,50,50"] * 17), png, "image/png", token=TOKEN),
+           (400, {"error": "bad_geometry"}))
+    expect("crop: no box", call("POST", "/crop?redact=1,1,5,5", png, "image/png", token=TOKEN), (400, {"error": "bad_geometry"}))
+    expect("crop: box off the page", call("POST", "/crop?box=2000,2000,2100,2100", png, "image/png", token=TOKEN),
+           (400, {"error": "bad_geometry"}))
+    expect("crop: a bad redact box", call("POST", "/crop?box=1,1,50,50&redact=1,2", png, "image/png", token=TOKEN),
+           (400, {"error": "bad_geometry"}))
+    try:
+        from PIL import Image
+    except ImportError:
+        print("skip crop pixel check (no Pillow here)")
+    else:
+        cut = Image.open(BytesIO(data)).convert("RGB")
+        expect("crop: the redact box is black, the rest is the page",
+               (cut.getpixel((107, 37)), any(cut.getpixel((x, 5)) != (0, 0, 0) for x in range(50))), ((0, 0, 0), True))
+
+    # Lines: one box, read by the recogniser alone.
+    expect("line: no token", call("POST", "/line?box=100,100,400,160", png, "image/png")[0], 401)
+    s, page = call("POST", "/ocr", png, "image/png", token=TOKEN)
+    best = max(page["lines"], key=lambda l: l["score"])
+    xs, ys = [p[0] for p in best["box"]], [p[1] for p in best["box"]]
+    s, b = call("POST", f"/line?box={int(min(xs))},{int(min(ys))},{int(max(xs)) + 1},{int(max(ys)) + 1}", png, "image/png",
+                token=TOKEN)
+    from difflib import SequenceMatcher
+    expect("line: the page's best line, read alone", (s, b.get("model"), SequenceMatcher(None, b.get("text", ""), best["text"]).ratio() >= 0.8,
+                                                      isinstance(b.get("score"), float)), (200, MODEL, True, True))
+    for path in ("/line", "/line?box=1,1,50,50&box=1,1,60,60", "/line?box=1,1,50,50&redact=1,1,5,5", "/line?box=2000,2000,2100,2100",
+                 "/line?box=50,1,1,50"):
+        expect(f"line: bad geometry {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_geometry"}))
+
+    expect("unsupported type", call("POST", "/ocr", png, "application/pdf", token=TOKEN)[0], 415)
+    expect("declared type mismatch", call("POST", "/ocr", png, "image/jpeg", token=TOKEN),
+           (415, {"error": "type_mismatch"}))
+    expect("garbage", call("POST", "/ocr", b"not an image at all", "image/png", token=TOKEN),
+           (400, {"error": "bad_image"}))
+    expect("empty body", call("POST", "/ocr", b"", "image/png", token=TOKEN)[0], 400)
+    expect("pixel bomb", call("POST", "/ocr", png_header_only(30000, 30000), "image/png", token=TOKEN),
+           (400, {"error": "bad_dimensions"}))
+    # Refusals before the body is read still reach the client (the body is drained, not reset).
+    expect("over 4 MB refused", call("POST", "/ocr", b"\x00" * (4 * 1024 * 1024 + 1), "image/png", token=TOKEN),
+           (413, {"error": "too_large"}))
+    expect("3 MB with no token refused", call("POST", "/ocr", b"\x00" * (3 * 1024 * 1024), "image/png"),
+           (401, {"error": "unauthorized"}))
+
+    # Connections past the limit are answered busy at once; a half-sent request is closed after the header budget.
+    # Inside the container only (check.sh run 1): through Docker's port proxy the host side connects at once
+    # whatever the service does, so the order the service sees connections in is not the order made here.
+    host, port = urlsplit(BASE).hostname, urlsplit(BASE).port
+    if os.environ.get("OCRBLAZE_CHECK_INSIDE") == "1":
+        held = [socket.create_connection((host, port), timeout=3) for _ in range(MAX_CONNECTIONS + 2)]
+        time.sleep(0.5)
+        extra = []
+        for s_ in held[-2:]:
+            try:
+                extra.append(s_.recv(64).split(b"\r\n")[0])
+            except OSError as e:
+                extra.append(type(e).__name__)
+        expect("connections past the limit", extra, [b"HTTP/1.1 503 Service Unavailable"] * 2)
+        held[0].sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n")  # and never the blank line
+        held[0].settimeout(HEADER_TIMEOUT + 3)
+        t = time.monotonic()
+        try:
+            closed = held[0].recv(64) == b""
+        except OSError:
+            closed = True
+        expect("half-sent headers closed within the budget", (closed, time.monotonic() - t < HEADER_TIMEOUT + 2), (True, True))
+        for s_ in held:
+            s_.close()
+    time.sleep(0.5)
+    expect("health after errors", call("GET", "/health")[0], 200)
+
+print("ALL OK" if not fails else f"FAILED: {fails}")
+sys.exit(1 if fails else 0)

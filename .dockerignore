@@ -1,0 +1,11 @@
+# The build context: only what the Dockerfile copies.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/**
+!examples/*.rs
+!tests/**/*.rs
+!build/requirements-convert.txt
+!build/fetch_models.py
+!build/split_det.py

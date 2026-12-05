@@ -1,0 +1,53 @@
+ocrblaze
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+This project reproduces, in Rust, the behaviour of the software below, so that its output matches theirs exactly.
+Where code was ported (translated line for line) the notice is kept next to it; where only behaviour was
+matched, the project is credited here.
+
+PaddleOCR and the PP-OCRv5 models (Apache License 2.0)
+  Copyright (c) PaddlePaddle Authors. https://github.com/PaddlePaddle/PaddleOCR
+  The detector and recogniser models are converted from the official PaddlePaddle releases on Hugging Face, pinned
+  by commit and SHA-256 (build/fetch_models.py). The detector pieces (build/split_det.py) are cut from that model.
+
+RapidOCR (Apache License 2.0)
+  Copyright (c) RapidAI. https://github.com/RapidAI/RapidOCR
+  src/engine.rs, src/tiled.rs and src/cvgeom reproduce RapidOCR 3.10's pre-processing, DBPostProcess,
+  sorted_boxes, crop and CTC decoding.
+
+OpenCV (Apache License 2.0) and its Carotene HAL (BSD 3-Clause, Copyright (c) 2015-2016 NVIDIA Corporation)
+  https://github.com/opencv/opencv
+  src/cvimg.rs and src/cvgeom reproduce OpenCV 4.10's resize (INTER_LINEAR, INTER_AREA), getPerspectiveTransform,
+  warpPerspective, findContours, minAreaRect, boxPoints and fillPoly, and Carotene's 1-channel linear resize.
+
+NumPy (BSD 3-Clause)
+  Copyright (c) 2005-2025, NumPy Developers. https://numpy.org
+  src/py.rs reproduces numpy's pairwise summation, ndarray.round and the argsort (introsort/heapsort) tie order.
+
+Clipper 6.4.2, as built into pyclipper 1.4.0 (Boost Software License 1.0)
+  Copyright (c) 2010-2017 Angus Johnson. https://www.angusj.com
+  src/cvgeom/clipper.rs is a port; the Boost licence text is at the top of that file.
+
+Shapely 2.2 / GEOS 3.14 (Shapely: BSD 3-Clause; GEOS: LGPL 2.1)
+  src/cvgeom reproduces the area and length Shapely gets from GEOS (the shoelace area and the summed edge lengths,
+  in GEOS's order of operations). No GEOS code is included.
+
+Pillow 13.0.0 (MIT-CMU / HPND)
+  Copyright (c) 1997-2011 Secret Labs AB, (c) 1995-2011 Fredrik Lundh and contributors, (c) 2010 Jeffrey A. Clark
+  and contributors. https://python-pillow.org
+  src/decode.rs and src/decode_c/shim.c reproduce Pillow's JPEG, PNG and WebP decoding, exif_transpose and RGB
+  conversion. At run time the server loads the libjpeg-turbo and libwebp libraries the Pillow wheel ships.
+
+libjpeg-turbo (IJG licence and BSD 3-Clause) and the Independent JPEG Group's software
+  This software is based in part on the work of the Independent JPEG Group.
+  src/decode_c/include/{jpeglib.h,jmorecfg.h,jconfig.h} are libjpeg-turbo's headers, with their notices; their licences are in
+  src/decode_c/include/LICENSE.md and README.ijg.
+
+libwebp (BSD 3-Clause)
+  Copyright (c) 2010, Google Inc. https://chromium.googlesource.com/webm/libwebp
+  src/decode_c/include/webp/ are libwebp's headers, with their notices; the licence and patent grant are in
+  src/decode_c/include/webp/COPYING and PATENTS.
+
+ONNX Runtime (MIT)
+  Copyright (c) Microsoft Corporation. https://github.com/microsoft/onnxruntime
+  Linked (download-binaries) or loaded at run time (load-dynamic, and the Docker image), not included in the source.

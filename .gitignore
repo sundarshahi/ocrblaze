@@ -1,0 +1,6 @@
+target/
+parity/*/data/
+parity/data-linux/
+models/
+__pycache__/
+parity/reference/wheels/

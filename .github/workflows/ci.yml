@@ -1,0 +1,53 @@
+name: CI
+
+# lint: rustfmt, clippy (-D warnings) on both feature sets, and the unit tests, in the Dockerfile's pinned Rust image.
+# image: builds the linux/amd64 image and check.sh's sidecar (no push, no login), then runs check/check.sh, the
+#   contract check (hardened container, no network, fail-closed without a token, memory peak limit).
+# The parity suite (parity/run.sh) takes ~an hour and several GB; it runs by hand (README.md, "How parity is proven").
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: fmt, clippy, unit tests
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/tmp/t -w /src \
+            "$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)" sh -euc '
+              rustup component add rustfmt clippy
+              cargo fmt --check
+              cargo clippy --locked --all-targets --features decode -- -D warnings
+              cargo clippy --locked --all-targets --no-default-features --features server,load-dynamic -- -D warnings
+              cargo test --locked --lib --features decode'
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the image and the check sidecar (no push, no login)
+        run: |
+          docker build --progress plain -t ocrblaze:ci .
+          docker build --progress plain --target check -t ocrblaze-check:ci .
+      - name: Contract check
+        env:
+          IMAGE: ocrblaze:ci
+          CHECK_IMAGE: ocrblaze-check:ci
+        run: check/check.sh
