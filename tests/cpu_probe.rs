@@ -19,7 +19,8 @@ fn every_forced_kernel() {
         eprintln!("SKIP: {dir} missing, run parity/run.sh cpu");
         return;
     };
-    let mut files: Vec<_> = rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    let mut files: Vec<_> =
+        rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     files.sort();
     let mut bad_total = 0;
     for p in files {
@@ -36,7 +37,13 @@ fn every_forced_kernel() {
                 s.sqrt() as f64 != f(&r[2])
             })
             .count();
-        let lanes = if feats.contains(&"AVX512_SKX") { 8 } else if feats.contains(&"AVX2") { 4 } else { 0 };
+        let lanes = if feats.contains(&"AVX512_SKX") {
+            8
+        } else if feats.contains(&"AVX2") {
+            4
+        } else {
+            0
+        };
         let a = j["argsort"].as_array().unwrap();
         let abad = a
             .iter()

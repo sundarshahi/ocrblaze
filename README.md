@@ -9,7 +9,7 @@ It comes as:
 - **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
 - a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
 
-Status: 0.1.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
+Status: 0.2.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
 
 An independent project: not affiliated with or endorsed by PaddlePaddle or Baidu. It runs their published
 PP-OCRv5 models (Apache-2.0), converted to ONNX.
@@ -76,7 +76,7 @@ Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answer
 | `OCRBLAZE_MODEL_ID` | `pp-ocrv5-mobile-devanagari` | the `model` field of every answer |
 | `OCRBLAZE_IMAGE_LIBS` | `/opt/ocrblaze/image-libs` | dir with Pillow 13.0.0's libjpeg-turbo and libwebp builds |
 | `OCRBLAZE_THREADS` | `2` | ONNX Runtime intra-op threads, in one pool all 12 model sessions share |
-| `OCRBLAZE_DET_TILE` | `384` | detector tile size (px); smaller uses less memory, same answers |
+| `OCRBLAZE_DET_TILE` | `384` (arm64), `0` (x86_64) | detector tile size (px); smaller uses less memory, same answers. `0` runs the whole detector: ~250 MiB more, and the only exact choice on x86_64 |
 | `OCRBLAZE_DET_MAX_SIDE` | `0` (off) | cap the detector's input side; changes the answers |
 | `OCRBLAZE_MAX_SIDE` | `2000` | long side a page is scaled down to (INTER_AREA) |
 | `OCRBLAZE_MAX_PIXELS` | `4500000` | larger pages: 400 `bad_dimensions`, refused before decoding |
@@ -138,15 +138,17 @@ Pillow 13.0.0, OpenCV 4.10, numpy 2.3.5, shapely 2.2, pyclipper 1.4, all hash-pi
 network). It records what each step returns and compares the Rust code with it **exactly**: equal bytes, not a
 tolerance.
 
-| Part | What is compared | Result (this repo, 2026-12-05, linux/arm64) |
+| Part | What is compared | Result (2026-12-05, GitHub's linux/arm64 Neoverse N2 and linux/amd64 x86 runners, each) |
 |---|---|---|
 | `py` | Python's `round`, numpy's `round`/`mean`/`argsort`, `str.isspace` | 138,648 cases, plus `isspace` over all of Unicode: identical |
 | `cvimg` | OpenCV resize (linear, area), perspective transform and warp, RapidOCR's crop | 29,420 cases: all exact |
 | `cvgeom` | detector post-processing: contours, minAreaRect, fillPoly, Shapely, pyclipper; synthetic and real detector maps | 34,000 unit cases, 8,000 Clipper offsets, 2,504 synthetic and 51 real detector maps (2,119 boxes): all exact |
 | `decode` | Pillow decode, EXIF transpose, RGB conversion; OpenCV JPEG q92 and PNG encoding | 274 files: identical pixels or the same refusal; JPEG same bytes, PNG same pixels |
-| `tiled` | the detector in tiles against the whole model, bit for bit | specimen page, tiles of 384, 512 and 256: bit-identical |
+| `tiled` | the detector in tiles against the whole model, bit for bit | arm64: specimen page, tiles of 384, 512 and 256: bit-identical (x86_64 runs the whole model, see Limits) |
 | `server` | `check/check.py` and the HTTP contract against the server on a mock engine | parts 1 and 3: all pass; part 2 skipped (see below) |
 | `e2e` | the server against the reference on generated pages: every `/ocr`, `/line`, `/crop`, `/rotate` answer | 40 pages, 216 / 216 answers identical |
+| `cpu` | the reference forced into each numpy argsort and OpenBLAS sdot kernel the CPU can run (`OPENBLAS_CORETYPE`, `NPY_DISABLE_CPU_FEATURES`) | 22 settings across both runners, 60,000 norms and 3,000 argsorts each: all exact |
+| `Recognisers` workflow | `e2e` with each other official PP-OCRv5 mobile recogniser | 11 recognisers, 1,421 / 1,421 answers identical |
 
 ```sh
 docker build --target models --output type=local,dest=parity/data-linux/models .
@@ -167,13 +169,22 @@ passes 300 MiB. CI runs it on every pull request and every push to main.
 
 - **Detector:** PP-OCRv5 *mobile* only. The tiled detector (`build/split_det.py`) is cut from that exact model by
   tensor name; another detector needs a new split, and its own parity run.
-- **Recognisers:** `devanagari_PP-OCRv5_mobile_rec` is proven. Other PP-OCRv5 mobile recognisers (latin, en,
-  cyrillic, ...) use the same code path and are expected to work, but no parity run covers them.
-- **Platforms:** parity is proven on linux/arm64. The amd64 image passes the contract check in CI, but the
-  parity suite has not been run on amd64. The library builds on macOS (`download-binaries`); the server is Unix only.
-- **OpenBLAS norm:** the crop size RapidOCR takes from `np.linalg.norm` on float32 points depends on OpenBLAS's
-  `sdot` kernel (on arm64: sequential accumulation with FMA, reproduced in `src/cvimg.rs`). A numpy linked to
-  another BLAS, or on another CPU kernel, may size a crop differently by a pixel in rare cases.
+- **Recognisers:** every official PP-OCRv5 mobile recogniser is proven side by side (the `Recognisers` workflow):
+  devanagari, the multilingual `PP-OCRv5_mobile_rec`, en, latin, eslav, cyrillic, korean, th, el, arabic, ta, te.
+  `build/fetch_models.py` builds any of them, pinned (`docker build --target models --build-arg RECS=...`).
+- **Platforms:** linux/arm64 and linux/amd64 are both proven by the whole parity suite (the `Parity` workflow, on
+  GitHub's Neoverse N2 and x86 runners; the Mac's Linux VM runs OpenBLAS's Neoverse N1 kernel, Graviton2's). The
+  reference's own per-CPU choices are reproduced, and `parity/run.sh cpu` forces each one:
+  - `np.argsort`: numpy's introsort, or x86-simd-sort on AVX-512 and AVX2 CPUs (`src/xss.rs`);
+  - `np.linalg.norm` (a crop's size): OpenBLAS's sdot with FMA on arm64 kernels without SVE, two rounded
+    products on SVE kernels (Neoverse N2/V1/V2) and on x86_64;
+  - OpenCV and pyclipper: FMA contraction and the Carotene HAL on arm64, neither on x86_64.
+  On x86_64 the detector runs whole by default (`OCRBLAZE_DET_TILE=0`, ~250 MiB more at a 2000 px page): ONNX
+  Runtime sums the page means there in its blocked layout, which the tiles don't reproduce (with tiles, the map's
+  last digits move and 3 of 216 parity answers differed). The library builds on macOS (`download-binaries`); the
+  server is Unix only.
+- **Other numpy/BLAS builds:** the reference is numpy 2.3.5 with its bundled OpenBLAS. Another numpy, or one
+  linked to another BLAS, may order equal widths or size a crop differently in rare cases.
 - **Decode:** the server decodes exactly as Pillow 13.0.0 does, by loading the libjpeg-turbo/libwebp builds that
   Pillow's wheel bundles (`OCRBLAZE_IMAGE_LIBS`). Other builds of those libraries may differ in the last bit.
 - **Text direction:** the angle classifier is off (as in the reference). Upright pages, or use `?rotate=`.

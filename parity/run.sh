@@ -120,6 +120,7 @@ part_e2e() {
   models
   run --memory 3g --cpus 2 -v "$P/data-linux/target/release/ocrblaze:/r/ocrblaze:ro" \
     -v "$MODELS_DIR:/r/models:ro" -v "$P/e2e:/p:ro" -e OCRBLAZE_IMAGE_LIBS=$SITE/pillow.libs -e REC="${REC:-}" \
+    ${OCRBLAZE_DET_TILE:+-e OCRBLAZE_DET_TILE=$OCRBLAZE_DET_TILE} \
     -e ORT_DYLIB_PATH=$SITE/onnxruntime/capi/libonnxruntime.so.1.31.1 \
     "$REF_IMAGE" python -I /p/compare.py /r/ocrblaze /r/models "${PAGES:-40}" "$SEED"
 }

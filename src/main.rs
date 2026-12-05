@@ -34,7 +34,10 @@ impl Server {
             config.recognizer = rec;
         }
         config.threads = env_int("OCRBLAZE_THREADS", 2).max(1) as usize;
-        config.tile = env_int("OCRBLAZE_DET_TILE", 384).max(32) as usize;
+        config.tile = match env_int("OCRBLAZE_DET_TILE", config.tile as i64) {
+            0 => 0, // the whole detector
+            t => t.max(32) as usize,
+        };
         config.det_max_side = env_int("OCRBLAZE_DET_MAX_SIDE", 0).max(0) as usize;
         #[cfg(target_os = "linux")]
         let dir = config.models_dir.clone();

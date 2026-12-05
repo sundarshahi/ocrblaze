@@ -16,15 +16,8 @@ N = {"x": "x", "c2": "p2o.pd_op.add.84.0", "a8": "p2o.pd_op.add.27.0", "p5": "p2
 S = {p: sess(f"det_{p}") for p in ("s1", "s2", "t3", "se3", "u3", "sex3", "ta", "sea", "tb", "sebw", "tc")}
 run = lambda p, f: S[p].run(None, {N[k]: np.ascontiguousarray(v) for k, v in f.items()})
 ARM = platform.machine() in ("aarch64", "arm64")
-MEAN = "lanes"  # x86 diagnosis (printed on x86): which order MLAS sums a channel in on this CPU
 def mlas_mean(plane):  # plane: float32, flattened channel
-    n = plane.size
-    if MEAN != "lanes":  # one running float32 sum in row-major order (NCHWc pooling: channels in the vector lanes)
-        r = np.float32(0)
-        for v in plane:
-            r = np.float32(r + v)
-        return np.float32(r / np.float32(n)) if MEAN == "seq_div" else np.float32(r * np.float32(1 / n))
-    q = n // 4 * 4
+    n = plane.size; q = n // 4 * 4
     l = np.cumsum(plane[:q].reshape(-1, 4), axis=0, dtype=np.float32)[-1] if q else np.zeros(4, np.float32)
     r = (l[0] + l[1]) + (l[2] + l[3]) if ARM else (l[0] + l[2]) + (l[1] + l[3])
     for v in plane[q:]:
@@ -71,6 +64,7 @@ def tiled(x, core=384, c4=64):
             prob[:, :, ys*4:ye*4, xs*4:xe*4] = pt[:, :, (ys-ty0)*4:(ye-ty0)*4, (xs-tx0)*4:(xe-tx0)*4]
     return prob
 whole = sess("PP-OCRv5_mobile_det")
+bad = 0
 for png in sys.argv[2:]:
     img = cv2.imread(png); h, w = img.shape[:2]
     ratio = 64 / min(h, w) if min(h, w) < 64 else 1.0
@@ -78,23 +72,14 @@ for png in sys.argv[2:]:
     r = cv2.resize(img, (rw, rh))
     x = ((r.astype("float32") * (1 / 255.0) - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])).transpose(2, 0, 1)[None].astype(np.float32)
     full = whole.run(None, {"x": x})[0]
-    if not ARM:  # until x86 is exact: which part differs
-        o2w, o8w = run("s1", {"x": x})
-        for core in (384, 256):
-            c2t = np.zeros_like(o2w); a8t = np.zeros_like(o8w); H, W = x.shape[2:]
-            for ys, ye, ty0, ty1 in spans(H, core, 32):
-                for xs, xe, tx0, tx1 in spans(W, core, 32):
-                    o2, o8 = run("s1", {"x": x[:, :, ty0:ty1, tx0:tx1]})
-                    c2t[:, :, ys//4:ye//4, xs//4:xe//4] = o2[:, :, (ys-ty0)//4:(ye-ty0)//4, (xs-tx0)//4:(xe-tx0)//4]
-                    a8t[:, :, ys//8:ye//8, xs//8:xe//8] = o8[:, :, (ys-ty0)//8:(ye-ty0)//8, (xs-tx0)//8:(xe-tx0)//8]
-            print(f"DIAG s1 tiles {core} vs one run: c2 same {np.array_equal(c2t, o2w)} (max {np.abs(c2t-o2w).max():.3g}), "
-                  f"a8 same {np.array_equal(a8t, o8w)}", flush=True)
-        for m in ("lanes", "seq_div", "seq_mul"):
-            MEAN = m
-            t = tiled(x, 384, 64)
-            print(f"DIAG mean {m}: identical bits {np.array_equal(t.view(np.uint32), full.view(np.uint32))}, "
-                  f"max diff {np.abs(t - full).max():.3g}", flush=True)
-        MEAN = "lanes"
     for core, c4 in ((384, 64), (512, 128), (256, 32)):
         t = tiled(x, core, c4)
-        print(png.rsplit("/", 1)[-1], f"{rw}x{rh} core {core}/{c4}: identical bits {np.array_equal(t.view(np.uint32), full.view(np.uint32))}, max diff {np.abs(t - full).max():.3g}, differing px {int((t != full).sum())}", flush=True)
+        same = np.array_equal(t.view(np.uint32), full.view(np.uint32))
+        bad += not same
+        print(png.rsplit("/", 1)[-1], f"{rw}x{rh} core {core}/{c4}: identical bits {same}, max diff {np.abs(t - full).max():.3g}, differing px {int((t != full).sum())}", flush=True)
+# x86_64 runs the whole model by default (ONNX Runtime's NCHWc pooling sums the page means in another order), so the
+# tiles must be exact on arm64 only; elsewhere this is a report.
+if bad and ARM:
+    sys.exit(f"{bad} tiled maps differ from the whole model")
+if bad:
+    print("x86_64: tiles differ in the last digits; ocrblaze runs the whole detector here by default")

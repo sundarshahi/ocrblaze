@@ -82,8 +82,6 @@ pub mod engine;
 )]
 #[doc(hidden)]
 pub mod py;
-#[doc(hidden)]
-pub mod xss;
 #[cfg(feature = "server")]
 #[doc(hidden)]
 pub mod server;
@@ -99,6 +97,10 @@ pub mod server;
 )]
 #[doc(hidden)]
 pub mod tiled;
+// a C++ port: x86 MINPD/MAXPD semantics need `!(a < b)` as written
+#[allow(clippy::too_many_arguments, clippy::neg_cmp_op_on_partial_ord)]
+#[doc(hidden)]
+pub mod xss;
 
 #[doc(hidden)]
 pub use cvimg::Img;
@@ -118,7 +120,9 @@ pub struct Config {
     /// ONNX Runtime threads inside one operator, in one pool all the models share.
     pub threads: usize,
     /// Detector tile side in pixels (a multiple of 32). Smaller tiles use less memory; the result is the same.
-    /// 384 is about 14 MiB under 512 for about 5% more time.
+    /// 384 is about 14 MiB under 512 for about 5% more time. 0 runs the whole detector
+    /// (`PP-OCRv5_mobile_det.onnx`) in one go: about 250 MiB more at a 2000 px page. The default is 384 on arm64
+    /// and 0 on x86_64, where only the whole model gives RapidOCR's exact map (tiles move its last digits).
     pub tile: usize,
     /// 0 = the detector sees the page at full resolution (RapidOCR `limit_type: min`, 64); else the long side is
     /// capped at this many pixels (`limit_type: max`), which is faster but can lose small text.
@@ -131,7 +135,7 @@ impl Config {
             models_dir: models_dir.into(),
             recognizer: DEFAULT_RECOGNIZER.into(),
             threads: 2,
-            tile: 384,
+            tile: if cfg!(target_arch = "x86_64") { 0 } else { 384 },
             det_max_side: 0,
         }
     }

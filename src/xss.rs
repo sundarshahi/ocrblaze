@@ -9,10 +9,18 @@ type Reg = Vec<(f64, usize)>; // one register: (key, index) per lane
 
 // x86 MINPD/MAXPD: the second operand unless the first is strictly smaller/larger.
 fn mn(a: f64, b: f64) -> f64 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 fn mx(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 /// kv cmp_merge(in1 = r, in2 = r permuted by `p`, mask): lanes in `mask` take the max, the rest the min; a lane
@@ -96,7 +104,9 @@ fn argsort_n(arr: &[f64], arg: &mut [usize], lanes: usize) {
         nv /= 2;
     }
     let mut v: Vec<Reg> = (0..nv)
-        .map(|r| (0..lanes).map(|l| arg.get(r * lanes + l).map_or((f64::INFINITY, usize::MAX), |&i| (arr[i], i))).collect())
+        .map(|r| {
+            (0..lanes).map(|l| arg.get(r * lanes + l).map_or((f64::INFINITY, usize::MAX), |&i| (arr[i], i))).collect()
+        })
         .collect();
     v.iter_mut().for_each(sort_reg);
     let mut per = 2;
@@ -113,7 +123,15 @@ fn argsort_n(arr: &[f64], arg: &mut [usize], lanes: usize) {
 
 /// One register partitioned around the pivot: indices with key < pivot to `l`, the rest towards `r_end`
 /// (the AVX-512 and AVX2 compress-stores place them differently). Returns how many were >= pivot.
-fn partition_vec(arg: &mut [usize], l: usize, r_end: usize, regv: &[(f64, usize)], pivot: f64, lo: &mut f64, hi: &mut f64) -> usize {
+fn partition_vec(
+    arg: &mut [usize],
+    l: usize,
+    r_end: usize,
+    regv: &[(f64, usize)],
+    pivot: f64,
+    lo: &mut f64,
+    hi: &mut f64,
+) -> usize {
     let lanes = regv.len();
     let ge: Vec<bool> = regv.iter().map(|&(k, _)| k >= pivot).collect();
     let n_ge = ge.iter().filter(|&&g| g).count();
@@ -157,7 +175,16 @@ fn gather(arr: &[f64], arg: &[usize], at: usize, lanes: usize) -> Reg {
 }
 
 /// argpartition_unrolled<vtype, argtype, 4> over arg[left..right).
-fn argpartition_unrolled(arr: &[f64], arg: &mut [usize], mut left: usize, mut right: usize, pivot: f64, smallest: &mut f64, biggest: &mut f64, lanes: usize) -> usize {
+fn argpartition_unrolled(
+    arr: &[f64],
+    arg: &mut [usize],
+    mut left: usize,
+    mut right: usize,
+    pivot: f64,
+    smallest: &mut f64,
+    biggest: &mut f64,
+    lanes: usize,
+) -> usize {
     const U: usize = 4;
     assert!(right - left > 8 * U * lanes, "only reached above 256 values");
     for _ in 0..(right - left) % (U * lanes) {
@@ -177,12 +204,12 @@ fn argpartition_unrolled(arr: &[f64], arg: &mut [usize], mut left: usize, mut ri
     let (mut lo, mut hi) = (*smallest, *biggest);
     let vl: Vec<Reg> = (0..U).map(|i| gather(arr, arg, left + lanes * i, lanes)).collect();
     let vr: Vec<Reg> = (0..U).map(|i| gather(arr, arg, right - lanes * (U - i), lanes)).collect();
-    let mut r_store = right - lanes;
+    let mut r_store = right - lanes;  // size_t in C++: the last store can step below 0 and wraps back
     let mut l_store = left;
     left += U * lanes;
     right -= U * lanes;
     while right != left {
-        let cur: Vec<Reg> = if (r_store + lanes) - right < left - l_store {
+        let cur: Vec<Reg> = if r_store.wrapping_add(lanes) - right < left - l_store {
             right -= U * lanes;
             (0..U).map(|i| gather(arr, arg, right + i * lanes, lanes)).collect()
         } else {
@@ -191,15 +218,15 @@ fn argpartition_unrolled(arr: &[f64], arg: &mut [usize], mut left: usize, mut ri
             c
         };
         for r in &cur {
-            let g = partition_vec(arg, l_store, r_store + lanes, r, pivot, &mut lo, &mut hi);
+            let g = partition_vec(arg, l_store, r_store.wrapping_add(lanes), r, pivot, &mut lo, &mut hi);
             l_store += lanes - g;
-            r_store -= g;
+            r_store = r_store.wrapping_sub(g);
         }
     }
     for r in vl.iter().chain(&vr) {
-        let g = partition_vec(arg, l_store, r_store + lanes, r, pivot, &mut lo, &mut hi);
+        let g = partition_vec(arg, l_store, r_store.wrapping_add(lanes), r, pivot, &mut lo, &mut hi);
         l_store += lanes - g;
-        r_store -= g;
+        r_store = r_store.wrapping_sub(g);
     }
     *smallest = lo;
     *biggest = hi;
@@ -280,7 +307,13 @@ fn introsort_loop(a: &mut [usize], first: usize, mut last: usize, mut depth: usi
 fn move_median_to_first(a: &mut [usize], r: usize, x: usize, y: usize, z: usize, lt: &dyn Fn(usize, usize) -> bool) {
     let c = |i: usize, j: usize| lt(a[i], a[j]);
     let m = if c(x, y) {
-        if c(y, z) { y } else if c(x, z) { z } else { x }
+        if c(y, z) {
+            y
+        } else if c(x, z) {
+            z
+        } else {
+            x
+        }
     } else if c(x, z) {
         x
     } else if c(y, z) {
@@ -291,7 +324,13 @@ fn move_median_to_first(a: &mut [usize], r: usize, x: usize, y: usize, z: usize,
     a.swap(r, m);
 }
 
-fn unguarded_partition(a: &mut [usize], mut first: usize, mut last: usize, pivot: usize, lt: &dyn Fn(usize, usize) -> bool) -> usize {
+fn unguarded_partition(
+    a: &mut [usize],
+    mut first: usize,
+    mut last: usize,
+    pivot: usize,
+    lt: &dyn Fn(usize, usize) -> bool,
+) -> usize {
     loop {
         while lt(a[first], a[pivot]) {
             first += 1;
@@ -352,7 +391,14 @@ fn heap_sort(a: &mut [usize], first: usize, last: usize, lt: &dyn Fn(usize, usiz
     }
 }
 
-fn adjust_heap(a: &mut [usize], first: usize, mut hole: usize, len: usize, v: usize, lt: &dyn Fn(usize, usize) -> bool) {
+fn adjust_heap(
+    a: &mut [usize],
+    first: usize,
+    mut hole: usize,
+    len: usize,
+    v: usize,
+    lt: &dyn Fn(usize, usize) -> bool,
+) {
     let top = hole;
     let mut child = hole;
     while child < (len - 1) / 2 {

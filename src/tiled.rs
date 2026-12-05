@@ -11,7 +11,9 @@
 //!   tb   c2, c3, out4, scales 3 and A -> conv B tiles, kept whole (24ch @1/4, 17 MB)
 //!   sebw conv B -> SE B's scale (ONNX Runtime's own pool on the stored map)
 //!   tc   conv B, scale B, p5, p4, x3, scale x3 -> probability tile   (halo 8 at 1/4 covers the head's 3x3 convs)
-//! The probability map is bit-identical to the whole model's (parity: parity/tiled_probe.py).
+//! The probability map is bit-identical to the whole model's on arm64 (parity: parity/tiled_probe.py). On x86_64,
+//! ONNX Runtime runs the whole model's page means in its blocked (NCHWc) layout, in an order the pieces don't
+//! reproduce (the last digits of the map move); there tile 0 runs the whole model instead (`Config::tile`).
 use ort::{session::Session, value::TensorRef};
 
 use crate::Img;
@@ -108,23 +110,27 @@ impl Mean {
 }
 
 pub struct Tiled {
-    s: [Session; 11], // NAMES
-    core: usize,      // s1 tile core at page scale, a multiple of 32
+    s: Vec<Session>, // NAMES, or the whole detector alone when core is 0
+    core: usize,     // s1 tile core at page scale, a multiple of 32; 0 = the whole model in one run
 }
 
 const HALO: usize = 32; // page pixels around an s1 tile
 const TAIL: usize = 64; // 1/4-scale core of a tail tile (tb, tc): small tiles, same speed, a quarter of 512's tensors
 const HALO4: usize = 8; // 1/4-scale pixels around a tail tile (a multiple of 8 keeps p5's 1/32 grid aligned)
 const BAND: usize = 32; // rows per band run (conv A: 96ch x 32 rows x 500 = 6 MB); even, so 1/16 rows stay whole
+const WHOLE: &str = "PP-OCRv5_mobile_det.onnx";
 const NAMES: [&str; 11] = ["s1", "s2", "t3", "se3", "u3", "sex3", "ta", "sea", "tb", "sebw", "tc"];
 
 impl Tiled {
     pub fn load(open: impl Fn(&str) -> ort::Result<Session>, core: usize) -> ort::Result<Tiled> {
+        if core == 0 {
+            return Ok(Tiled { s: vec![open(WHOLE)?], core: 0 });
+        }
         let mut s = Vec::with_capacity(NAMES.len());
         for n in NAMES {
             s.push(open(&format!("det_{n}.onnx"))?);
         }
-        Ok(Tiled { s: s.try_into().ok().unwrap(), core: core.max(32) / 32 * 32 })
+        Ok(Tiled { s, core: core.max(32) / 32 * 32 })
     }
 
     fn run(&mut self, piece: &str, inputs: &[(&'static str, &Map)], outputs: &[&str]) -> ort::Result<Vec<Map>> {
@@ -170,6 +176,18 @@ impl Tiled {
     /// The probability map for the resized page `r` (sides multiples of 32), as the whole model would give it.
     pub fn prob(&mut self, r: std::borrow::Cow<'_, Img>) -> ort::Result<Vec<f32>> {
         let (rh, rw) = (r.h, r.w);
+        if self.core == 0 {
+            let mut x = Map::zeros(3, rh, rw);
+            for (p, px) in r.d.chunks_exact(3).enumerate() {
+                for c in 0..3 {
+                    x.d[c * rh * rw + p] = det_input(px[c], c);
+                }
+            }
+            drop(r);
+            let t = TensorRef::from_array_view(([1usize, 3, rh, rw], &x.d[..]))?;
+            let out = self.s[0].run(ort::inputs!["x" => t])?;
+            return Ok(out[0].try_extract_tensor::<f32>()?.1.to_vec());
+        }
         let (h4, w4) = (rh / 4, rw / 4);
         let mut c2 = Map::zeros(12, h4, w4);
         let mut a8 = Map::zeros(96, rh / 8, rw / 8);
