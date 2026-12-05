@@ -1,6 +1,9 @@
 //! Bit-exact ports of the OpenCV 4.10 (opencv-python-headless 4.10.0.84, Linux aarch64) image
 //! operations the OCR pipeline uses. That wheel is built with the Carotene HAL, which takes over
 //! some 8-bit resizes; those paths are ported too.
+//! On x86_64 the same calls run without Carotene and without FMA contraction (see `gcc_fma`).
+
+use crate::cvgeom::GccFma;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Img {
@@ -16,8 +19,8 @@ impl Img {
     }
 }
 
-// The wheel's GCC -O3 contracts `a*b + c` into FMA (-ffp-contract=fast); every `mul_add` below is
-// such a spot. The parity data requires FMA everywhere it can tell; the resize coordinate setup and
+// The aarch64 wheel's GCC -O3 contracts `a*b + c` into FMA (-ffp-contract=fast); every `gcc_fma` below is
+// such a spot (plain on x86_64, whose wheel targets a baseline without FMA). The parity data requires FMA everywhere it can tell; the resize coordinate setup and
 // the warp block origin give identical output either way and follow the same GCC pattern.
 
 /// cvRound: round half to even, saturating.
@@ -42,7 +45,8 @@ pub fn resize_linear(src: &Img, dw: usize, dh: usize) -> Img {
         return src.clone();
     }
     let (ix, iy) = (dw as f64 / src.w as f64, dh as f64 / src.h as f64);
-    if src.c == 1 && carotene_linear_ok(src.w, src.h, dw, dh, ix, iy) {
+    // Carotene is the ARM builds' HAL; x86_64 wheels run OpenCV's own code for every resize.
+    if cfg!(target_arch = "aarch64") && src.c == 1 && carotene_linear_ok(src.w, src.h, dw, dh, ix, iy) {
         return carotene_linear_c1(src, dw, dh, (1.0 / ix) as f32, (1.0 / iy) as f32);
     }
     if let (Some(2), Some(2)) = (int_scale(1.0 / ix), int_scale(1.0 / iy)) {
@@ -80,12 +84,12 @@ fn linear_generic(src: &Img, dw: usize, dh: usize, ix: f64, iy: f64, area: bool)
     let coord = |d: usize, inv: f64| -> (i64, f32) {
         let s = 1.0 / inv;
         if !area {
-            let f = (d as f64 + 0.5).mul_add(s, -0.5) as f32;
+            let f = (d as f64 + 0.5).gcc_fma(s, -0.5) as f32;
             let i = f.floor();
             (i as i64, f - i)
         } else {
             let i = (d as f64 * s).floor() as i64;
-            let f = (-((i + 1) as f64)).mul_add(inv, (d + 1) as f64) as f32;
+            let f = (-((i + 1) as f64)).gcc_fma(inv, (d + 1) as f64) as f32;
             (i, if f <= 0.0 { 0.0 } else { f - f.floor() })
         }
     };
@@ -189,7 +193,7 @@ fn area_general(src: &Img, dw: usize, dh: usize, sx: f64, sy: f64) -> Img {
         buf.fill(0.0);
         for &(dx, sx, a) in &xt {
             for k in 0..cn {
-                buf[dx * cn + k] = (row[sx * cn + k] as f32).mul_add(a, buf[dx * cn + k]);
+                buf[dx * cn + k] = (row[sx * cn + k] as f32).gcc_fma(a, buf[dx * cn + k]);
             }
         }
         if dy != prev {
@@ -199,7 +203,7 @@ fn area_general(src: &Img, dw: usize, dh: usize, sx: f64, sy: f64) -> Img {
             sum.iter_mut().zip(&buf).for_each(|(s, &b)| *s = beta * b);
             prev = dy;
         } else {
-            sum.iter_mut().zip(&buf).for_each(|(s, &b)| *s = beta.mul_add(b, *s));
+            sum.iter_mut().zip(&buf).for_each(|(s, &b)| *s = beta.gcc_fma(b, *s));
         }
     }
     store(&sum, &mut out.d[prev * dw * cn..(prev + 1) * dw * cn]);
@@ -235,7 +239,7 @@ fn resize_linear_opencv_c1(src: &Img, dw: usize, dh: usize, wr: f32, hr: f32) ->
     let ox = 0.5f32 * wr - 0.5;
     let cols: Vec<(usize, usize, u32)> = (0..dw)
         .map(|i| {
-            let w = wr.mul_add(i as f32, ox);
+            let w = wr.gcc_fma(i as f32, ox);
             let wi = w as i32;
             let h = if (wi as f32) < w { wi + 1 } else { wi };
             let cw = ((h as f32 - w) * 128.0) as u32 & 0xff;
@@ -246,7 +250,7 @@ fn resize_linear_opencv_c1(src: &Img, dw: usize, dh: usize, wr: f32, hr: f32) ->
     let mut out = Img::new(dw, dh, 1);
     let mut v = vec![0u32; src.w];
     for r in 0..dh {
-        let w = (r as f32).mul_add(hr, oy);
+        let w = (r as f32).gcc_fma(hr, oy);
         let r0 = w.floor() as i64;
         let rw = ((r0 + 1) as f32 - w) * 128.0;
         let rw = rw as u32 & 0xff;
@@ -268,7 +272,7 @@ fn downsample_bilinear_8uc1(src: &Img, dw: usize, dh: usize, wr: f32, hr: f32) -
     let (ox, oy) = (0.5f32 * wr - 0.5, 0.5f32 * hr - 0.5);
     let cols: Vec<(usize, usize, i32)> = (0..dw)
         .map(|c| {
-            let f = (c as f32).mul_add(wr, ox);
+            let f = (c as f32).gcc_fma(wr, ox);
             let c1 = f as i64; // truncation, not floor
             let cw = ((((c1 + 1) as f32 - f) * 2048.0 + 0.5).floor() as i32) as i16 as i32;
             (c1.max(0) as usize, (c1 + 1).min(sw - 1) as usize, cw)
@@ -277,7 +281,7 @@ fn downsample_bilinear_8uc1(src: &Img, dw: usize, dh: usize, wr: f32, hr: f32) -
     let qdmulh = |a: i16, b: i16| ((2 * a as i32 * b as i32) >> 16).clamp(-32768, 32767) as i16;
     let mut out = Img::new(dw, dh, 1);
     for row in 0..dh {
-        let r = (row as f32).mul_add(hr, oy);
+        let r = (row as f32).gcc_fma(hr, oy);
         let r0 = r.floor() as i64;
         let rw = (((r0 + 1) as f32 - r) * 2048.0 + 0.5).floor() as i32;
         let s0 = &src.d[r0.max(0) as usize * src.w..];
@@ -343,15 +347,15 @@ fn lu_solve(a: &mut [[f64; 8]; 8], b: &mut [f64; 8]) -> bool {
         for j in i + 1..m {
             let alpha = a[j][i] * d;
             for k in i + 1..m {
-                a[j][k] = alpha.mul_add(a[i][k], a[j][k]);
+                a[j][k] = alpha.gcc_fma(a[i][k], a[j][k]);
             }
-            b[j] = alpha.mul_add(b[i], b[j]);
+            b[j] = alpha.gcc_fma(b[i], b[j]);
         }
     }
     for i in (0..m).rev() {
         let mut s = b[i];
         for k in i + 1..m {
-            s = (-a[i][k]).mul_add(b[k], s);
+            s = (-a[i][k]).gcc_fma(b[k], s);
         }
         b[i] = s / a[i][i];
     }
@@ -360,7 +364,7 @@ fn lu_solve(a: &mut [[f64; 8]; 8], b: &mut [f64; 8]) -> bool {
 
 /// `a*b - c*d` as GCC contracts it
 fn fms(a: f64, b: f64, c: f64, d: f64) -> f64 {
-    a.mul_add(b, -(c * d))
+    a.gcc_fma(b, -(c * d))
 }
 
 /// cv::invert(DECOMP_LU) closed-form 3x3 path; zeros when singular.
@@ -369,7 +373,7 @@ fn invert3(s: &[f64; 9]) -> [f64; 9] {
     let c0 = fms(m(1, 1), m(2, 2), m(1, 2), m(2, 1));
     let c1 = fms(m(1, 0), m(2, 2), m(1, 2), m(2, 0));
     let c2 = fms(m(1, 0), m(2, 1), m(1, 1), m(2, 0));
-    let det = m(0, 2).mul_add(c2, fms(m(0, 0), c0, m(0, 1), c1));
+    let det = m(0, 2).gcc_fma(c2, fms(m(0, 0), c0, m(0, 1), c1));
     if det == 0.0 {
         return [0.0; 9];
     }
@@ -379,7 +383,7 @@ fn invert3(s: &[f64; 9]) -> [f64; 9] {
         fms(m(0, 2), m(2, 1), m(0, 1), m(2, 2)) * d,
         fms(m(0, 1), m(1, 2), m(0, 2), m(1, 1)) * d,
         // shares its products with det's c1 (CSE), so GCC fused m10*m22 into both uses
-        (-m(1, 0)).mul_add(m(2, 2), m(1, 2) * m(2, 0)) * d,
+        (-m(1, 0)).gcc_fma(m(2, 2), m(1, 2) * m(2, 0)) * d,
         fms(m(0, 0), m(2, 2), m(0, 2), m(2, 0)) * d,
         fms(m(0, 2), m(1, 0), m(0, 0), m(1, 2)) * d,
         fms(m(1, 0), m(2, 1), m(1, 1), m(2, 0)) * d,
@@ -452,15 +456,15 @@ pub fn warp_perspective_cubic_replicate(src: &Img, m: [f64; 9], dw: usize, dh: u
     for y in 0..dh {
         for x in (0..dw).step_by(bw0) {
             let (xf, yf) = (x as f64, y as f64);
-            let x0 = m[0].mul_add(xf, m[1] * yf) + m[2];
-            let y0 = m[3].mul_add(xf, m[4] * yf) + m[5];
-            let w0 = m[6].mul_add(xf, m[7] * yf) + m[8];
+            let x0 = m[0].gcc_fma(xf, m[1] * yf) + m[2];
+            let y0 = m[3].gcc_fma(xf, m[4] * yf) + m[5];
+            let w0 = m[6].gcc_fma(xf, m[7] * yf) + m[8];
             for x1 in 0..bw0.min(dw - x) {
                 let xf1 = x1 as f64;
-                let w = m[6].mul_add(xf1, w0);
+                let w = m[6].gcc_fma(xf1, w0);
                 let w = if w != 0.0 { INTER_TAB_SIZE as f64 / w } else { 0.0 };
-                let fx = (m[0].mul_add(xf1, x0) * w).clamp(i32::MIN as f64, i32::MAX as f64);
-                let fy = (m[3].mul_add(xf1, y0) * w).clamp(i32::MIN as f64, i32::MAX as f64);
+                let fx = (m[0].gcc_fma(xf1, x0) * w).clamp(i32::MIN as f64, i32::MAX as f64);
+                let fy = (m[3].gcc_fma(xf1, y0) * w).clamp(i32::MIN as f64, i32::MAX as f64);
                 let (xi, yi) = (rne64(fx), rne64(fy));
                 let sx = sat_i16(xi >> INTER_BITS) as i32 - 1;
                 let sy = sat_i16(yi >> INTER_BITS) as i32 - 1;
@@ -485,11 +489,20 @@ pub fn warp_perspective_cubic_replicate(src: &Img, m: [f64; 9], dw: usize, dh: u
 
 // ======================== RapidOCR get_rotate_crop_image ========================
 
-/// np.linalg.norm(p - q) on float32 points.
+/// np.linalg.norm(p - q) on float32 points: numpy -> OpenBLAS sdot, whose kernel OpenBLAS picks per CPU. Its arm64
+/// kernels without SVE (Neoverse N1 = Graviton2, Cortex-A, ThunderX2, generic ARMv8) accumulate with FMA; its SVE
+/// kernels (Neoverse N2/V1/V2 = Graviton3/4, A64FX) and every x86_64 kernel add two rounded products
+/// (parity/run.sh cpu forces each kernel).
 fn norm32(p: [f32; 2], q: [f32; 2]) -> f32 {
     let (a, b) = (p[0] - q[0], p[1] - q[1]);
-    // numpy -> OpenBLAS sdot: sequential float32 accumulation with FMA
-    b.mul_add(b, a * a).sqrt()
+    if sdot_fma() { b.mul_add(b, a * a) } else { a * a + b * b }.sqrt()
+}
+
+fn sdot_fma() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return !std::arch::is_aarch64_feature_detected!("sve");
+    #[cfg(not(target_arch = "aarch64"))]
+    false
 }
 
 /// rapidocr/utils/process_img.py::get_rotate_crop_image.

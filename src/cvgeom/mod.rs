@@ -325,7 +325,23 @@ pub fn convex_hull(data: &[[i32; 2]]) -> Vec<[i32; 2]> {
 }
 
 fn fma(a: f32, b: f32, c: f32) -> f32 {
-    a.mul_add(b, c)
+    a.gcc_fma(b, c)
+}
+
+/// `a*b + c` as the reference's GCC builds compute it: contracted into one FMA on aarch64 (-ffp-contract=fast);
+/// two roundings on x86_64, whose baseline (the wheels' target) has no FMA instruction.
+pub(crate) trait GccFma {
+    fn gcc_fma(self, b: Self, c: Self) -> Self;
+}
+impl GccFma for f32 {
+    fn gcc_fma(self, b: f32, c: f32) -> f32 {
+        if cfg!(target_arch = "aarch64") { self.mul_add(b, c) } else { self * b + c }
+    }
+}
+impl GccFma for f64 {
+    fn gcc_fma(self, b: f64, c: f64) -> f64 {
+        if cfg!(target_arch = "aarch64") { self.mul_add(b, c) } else { self * b + c }
+    }
 }
 
 /// `rotatingCalipers(CALIPERS_MINAREARECT)` → (corner, vector1, vector2).

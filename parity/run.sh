@@ -34,7 +34,8 @@ clean() {  # files the image wrote as uid 10001 may not be ours to delete (Linux
 data() { clean "$1"; mkdir -p "$P/$1/data"; chmod 777 "$P/$1/data"; }   # the image runs as uid 10001
 test_() {  # fails the part if a test fails, or skips for want of its data
   local out
-  out=$(cd "$C" && "${BG[@]}" cargo test --release -j 2 "$@" -- --nocapture --test-threads 1 2>&1) || { echo "$out" | tail -30; return 1; }
+  out=$(cd "$C" && "${BG[@]}" cargo test --release -j 2 "$@" -- --nocapture --test-threads 1 2>&1) || {
+    echo "$out" | grep -vE '^\s*(Compiling|Finished|Running|running [0-9]|$)' | tail -120; return 1; }
   echo "$out" | grep -E "exact|identical|SKIP|test result" || true
   ! echo "$out" | grep -q SKIP
 }

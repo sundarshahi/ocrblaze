@@ -21,6 +21,7 @@
 //! union clean-up inside `ClipperOffset::Execute(Paths&, delta)`. Only the closed-path code paths are ported
 //! (use_lines branches only fire for open paths; PreserveCollinear, StrictlySimple and PolyTree are off).
 //! Pointers become indices into arenas; `NIL` is the null pointer.
+use super::GccFma;
 use std::collections::BinaryHeap;
 
 const NIL: usize = usize::MAX;
@@ -1525,13 +1526,13 @@ impl Clipper {
                 ip.y = round(ip.x as f64 / e1.dx + b1);
             }
         } else {
-            // mul_add here and in do_offset: the GCC-built pyclipper contracts a*b+c into FMA (first product fused);
+            // gcc_fma here and in do_offset: the GCC-built pyclipper contracts a*b+c into FMA (first product fused);
             // plain arithmetic misses 149 of the 8000 parity cases.
-            let b1 = (-(e1.bot.y as f64)).mul_add(e1.dx, e1.bot.x as f64);
-            let b2 = (-(e2.bot.y as f64)).mul_add(e2.dx, e2.bot.x as f64);
+            let b1 = (-(e1.bot.y as f64)).gcc_fma(e1.dx, e1.bot.x as f64);
+            let b2 = (-(e2.bot.y as f64)).gcc_fma(e2.dx, e2.bot.x as f64);
             let q = (b2 - b1) / (e1.dx - e2.dx);
             ip.y = round(q);
-            ip.x = if e1.dx.abs() < e2.dx.abs() { round(e1.dx.mul_add(q, b1)) } else { round(e2.dx.mul_add(q, b2)) };
+            ip.x = if e1.dx.abs() < e2.dx.abs() { round(e1.dx.gcc_fma(q, b1)) } else { round(e2.dx.gcc_fma(q, b2)) };
         }
         if ip.y < e1.top.y || ip.y < e2.top.y {
             ip.y = if e1.top.y > e2.top.y { e1.top.y } else { e2.top.y };
@@ -2146,14 +2147,14 @@ fn do_offset(src: &[P], delta: f64) -> Vec<P> {
     }
     let len = src.len();
     let normals: Vec<(f64, f64)> = (0..len).map(|j| unit_normal(src[j], src[(j + 1) % len])).collect();
-    let at = |s: P, n: (f64, f64)| p(round(n.0.mul_add(delta, s.x as f64)), round(n.1.mul_add(delta, s.y as f64)));
+    let at = |s: P, n: (f64, f64)| p(round(n.0.gcc_fma(delta, s.x as f64)), round(n.1.gcc_fma(delta, s.y as f64)));
     let mut out = vec![];
     let mut k = len - 1;
     for j in 0..len {
         let (nk, nj, s) = (normals[k], normals[j], src[j]);
-        let mut sin_a = nk.0.mul_add(nj.1, -(nj.0 * nk.1));
+        let mut sin_a = nk.0.gcc_fma(nj.1, -(nj.0 * nk.1));
         if (sin_a * delta).abs() < 1.0 {
-            if nk.0.mul_add(nj.0, nj.1 * nk.1) > 0.0 {
+            if nk.0.gcc_fma(nj.0, nj.1 * nk.1) > 0.0 {
                 out.push(at(s, nk));
                 continue; // k is not advanced here (OffsetPoint returns early)
             }
@@ -2167,14 +2168,14 @@ fn do_offset(src: &[P], delta: f64) -> Vec<P> {
             out.push(s);
             out.push(at(s, nj));
         } else {
-            let a = sin_a.atan2(nk.0.mul_add(nj.0, nk.1 * nj.1));
+            let a = sin_a.atan2(nk.0.gcc_fma(nj.0, nk.1 * nj.1));
             let n = (round(steps_per_rad * a.abs()) as i32).max(1);
             let (mut x, mut yy) = nk;
             for _ in 0..n {
                 out.push(at(s, (x, yy)));
                 let x2 = x;
-                x = x.mul_add(cos, -(sin * yy));
-                yy = x2.mul_add(sin, yy * cos);
+                x = x.gcc_fma(cos, -(sin * yy));
+                yy = x2.gcc_fma(sin, yy * cos);
             }
             out.push(at(s, nj));
         }

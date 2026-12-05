@@ -45,9 +45,35 @@ pub fn mean(a: &[f64]) -> f64 {
     pairwise_sum(a) / a.len() as f64
 }
 
-/// np.argsort(v) with the default kind on aarch64: numpy's introsort (aquicksort_, quicksort.cpp), whose order of
-/// equal values is what it is, so it has to be this exact algorithm.
+/// np.argsort(v) with the default kind, as numpy 2.3 runs it on this CPU: x86-simd-sort on x86_64 CPUs with
+/// AVX512_SKX (8 lanes) or AVX2 (4 lanes), its own introsort everywhere else. Each leaves equal values in its own
+/// order, so each is replayed exactly.
 pub fn argsort(v: &[f64]) -> Vec<usize> {
+    match simd_sort_lanes() {
+        0 => introsort(v),
+        lanes => crate::xss::argsort(v, lanes),
+    }
+}
+
+/// The lanes numpy's x86_simd_argsort dispatch picks here (0 = none): its AVX512_SKX target needs AVX-512
+/// F/CD/BW/DQ/VL, its AVX2 target AVX2 (+ F16C, which numpy's AVX2 implies).
+pub fn simd_sort_lanes() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        if has!("avx512f") && has!("avx512cd") && has!("avx512bw") && has!("avx512dq") && has!("avx512vl") {
+            return 8;
+        }
+        if has!("avx2") && has!("f16c") {
+            return 4;
+        }
+    }
+    0
+}
+
+/// numpy's introsort (aquicksort_, quicksort.cpp), whose order of equal values is what it is, so it has to be
+/// this exact algorithm.
+pub fn introsort(v: &[f64]) -> Vec<usize> {
     let less = |a: f64, b: f64| a < b || (b.is_nan() && !a.is_nan());
     let mut t: Vec<usize> = (0..v.len()).collect();
     if t.len() < 2 {

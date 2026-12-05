@@ -82,6 +82,8 @@ pub mod engine;
 )]
 #[doc(hidden)]
 pub mod py;
+#[doc(hidden)]
+pub mod xss;
 #[cfg(feature = "server")]
 #[doc(hidden)]
 pub mod server;
