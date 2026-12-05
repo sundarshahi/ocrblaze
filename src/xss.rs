@@ -204,7 +204,7 @@ fn argpartition_unrolled(
     let (mut lo, mut hi) = (*smallest, *biggest);
     let vl: Vec<Reg> = (0..U).map(|i| gather(arr, arg, left + lanes * i, lanes)).collect();
     let vr: Vec<Reg> = (0..U).map(|i| gather(arr, arg, right - lanes * (U - i), lanes)).collect();
-    let mut r_store = right - lanes;  // size_t in C++: the last store can step below 0 and wraps back
+    let mut r_store = right - lanes; // size_t in C++: the last store can step below 0 and wraps back
     let mut l_store = left;
     left += U * lanes;
     right -= U * lanes;
