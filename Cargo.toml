@@ -58,3 +58,10 @@ codegen-units = 1
 
 [profile.test]
 opt-level = 3
+
+
+[package.metadata.docs.rs]
+
+# docs.rs builds with no network: skip the ONNX Runtime download
+no-default-features = true
+features = ["load-dynamic"]
