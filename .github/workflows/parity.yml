@@ -1,0 +1,39 @@
+name: Parity
+
+# The whole parity suite (parity/run.sh) against the Python reference, on GitHub's linux/amd64 and linux/arm64
+# runners: every part compared exactly, on both architectures. About an hour; run by hand and before each release.
+# Models: the release assets, each checked against the SHA-256 pinned in build/ before use.
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: release tag to take the model files from
+        default: v0.1.0
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Models from the release, checked against the pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.models }}
+        run: |
+          mkdir -p parity/data-linux/models
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir parity/data-linux/models
+          build/release-models.sh parity/data-linux/models "$TAG" | head -n -4
+      - name: parity/run.sh (py cvimg cvgeom decode tiled server e2e)
+        run: |
+          uname -m; nproc; grep -m1 -E 'model name|CPU part' /proc/cpuinfo || true
+          parity/run.sh
