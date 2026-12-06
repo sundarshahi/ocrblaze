@@ -3,6 +3,8 @@ only (check/specimen_receipt.png: a generated page, made-up text); never a real 
 
 Usage: OCRBLAZE_CHECK_TOKEN=... python3 -I check.py http://127.0.0.1:18869            # a container with that token
        python3 -I check.py http://127.0.0.1:18869 --no-token                       # a container with no token
+OCRBLAZE_CHECK_PDF=1: the container accepts PDFs (OCRBLAZE_PDF_MAX_BYTES=4194304); checks PDF pages instead of their
+refusal.
 Stdlib only; the webp and downscale checks also need Pillow and are skipped without it. The token is never printed.
 """
 import base64
@@ -24,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = sys.argv[1].rstrip("/")
 NO_TOKEN = "--no-token" in sys.argv[2:]
 TOKEN = os.environ.get("OCRBLAZE_CHECK_TOKEN", "")
+PDF = os.environ.get("OCRBLAZE_CHECK_PDF") == "1"
 MODEL = "pp-ocrv5-mobile-devanagari"
 MAX_CONNECTIONS, HEADER_TIMEOUT = 16, 5  # the service's defaults
 fails = []
@@ -78,6 +81,26 @@ def png_header_only(w, h):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
         chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b"")
+
+
+def pdf_file(objects):
+    """A PDF from its objects' bodies (object 1 the catalog), with a correct xref."""
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for i, body in enumerate(objects):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % (i + 1) + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    return bytes(out + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+
+
+def pdf_one_page(content, resources=b"<< >>", extra=()):
+    def stream(body, data):
+        return b"<< " + body + b" /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"
+    return pdf_file([b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                     b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources " + resources + b" >>",
+                     stream(b"", content), *(stream(b, d) for b, d in extra)])
 
 
 png = open(os.path.join(HERE, "specimen_receipt.png"), "rb").read()
@@ -241,7 +264,54 @@ else:
                  "/line?box=50,1,1,50"):
         expect(f"line: bad geometry {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_geometry"}))
 
-    expect("unsupported type", call("POST", "/ocr", png, "application/pdf", token=TOKEN)[0], 415)
+    if not PDF:
+        expect("PDF refused unless switched on", call("POST", "/ocr", png, "application/pdf", token=TOKEN)[0], 415)
+    else:
+        # Pages of a PDF, drawn in the sandboxed child (src/sandbox.rs). The specimen at 300 dpi renders back to its
+        # own 900 x 1300 pixels.
+        try:
+            from PIL import Image
+        except ImportError:
+            sys.exit("OCRBLAZE_CHECK_PDF=1 needs Pillow (the check image)")
+        img = Image.open(BytesIO(png)).convert("RGB")
+        for name, mode in (("JPEG inside (phones, colour scanners)", "RGB"), ("fax G4 inside (office scanners)", "1")):
+            buf = BytesIO()
+            img.convert(mode).save(buf, "PDF", resolution=300.0)
+            s, b = call("POST", "/ocr?page=1", buf.getvalue(), "application/pdf", token=TOKEN)
+            expect(f"pdf page, {name}", (s, b.get("page"), b.get("pages"), b.get("width"), b.get("height"), b.get("model")),
+                   (200, 1, 1, 900, 1300, MODEL))
+            same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
+            print(f"     pdf parity ({name}): {same}/{len(want)} reference lines reproduced exactly")
+            if same / len(want) < 0.8:
+                fails.append(f"pdf parity {name}")
+        jpdf = BytesIO()
+        img.save(jpdf, "PDF", resolution=300.0)
+        jpdf = jpdf.getvalue()
+        s, b = call("POST", "/ocr?page=1&rotate=90", jpdf, "application/pdf", token=TOKEN)
+        expect("pdf page turned", (s, b.get("width"), b.get("height")), (200, 1300, 900))
+        expect("pdf with no page= is not a picture", call("POST", "/ocr", jpdf, "application/pdf", token=TOKEN)[0], 415)
+        for path in ("/ocr?page=2", "/ocr?page=0", "/ocr?page=x", "/ocr?page=123456", "/ocr?page=1&page=1"):
+            expect(f"pdf: bad page {path}", call("POST", path, jpdf, "application/pdf", token=TOKEN), (400, {"error": "bad_page"}))
+        expect("page= on a picture", call("POST", "/ocr?page=1", png, "image/png", token=TOKEN), (400, {"error": "bad_page"}))
+        expect("pdf: not a PDF", call("POST", "/ocr?page=1", b"%PDF-1.7\n" + os.urandom(4096), "application/pdf", token=TOKEN),
+               (400, {"error": "bad_pdf"}))
+        expect("pdf over the size limit", call("POST", "/ocr?page=1", b"\x00" * (4 * 1024 * 1024 + 1), "application/pdf",
+                                               token=TOKEN), (413, {"error": "too_large"}))
+        # Hostile pages end their child, not the server: an image claiming 10.8 GB of pixels, a form drawing itself.
+        side = 60000
+        bomb = pdf_one_page(b"q 612 0 0 792 0 0 cm /Im0 Do Q", b"<< /XObject << /Im0 5 0 R >> >>", [(
+            b"/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+            b"/Filter /FlateDecode" % (side, side), zlib.compress(b"\0" * (1 << 24), 9))])
+        loop = pdf_one_page(b"/F0 Do", b"<< /XObject << /F0 5 0 R >> >>", [(
+            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /F0 5 0 R >> >>",
+            b"q 0.99 0 0 0.99 1 1 cm /F0 Do Q 0 0 1 1 re f")])
+        for name, body in (("image bomb", bomb), ("self-drawing form", loop)):
+            t = time.monotonic()
+            s, b = call("POST", "/ocr?page=1", body, "application/pdf", token=TOKEN)
+            print(f"     {name}: {s} {b} in {time.monotonic() - t:.1f} s")
+            expect(f"pdf: {name} refused, quickly", (s in (200, 400), s == 200 or b.get("error") in
+                   ("unreadable_pdf", "pdf_too_slow", "empty_page"), time.monotonic() - t < 25), (True, True, True))
+        expect("pdf: the server still reads after them", call("POST", "/ocr?page=1", jpdf, "application/pdf", token=TOKEN)[0], 200)
     expect("declared type mismatch", call("POST", "/ocr", png, "image/jpeg", token=TOKEN),
            (415, {"error": "type_mismatch"}))
     expect("garbage", call("POST", "/ocr", b"not an image at all", "image/png", token=TOKEN),

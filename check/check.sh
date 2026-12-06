@@ -5,6 +5,8 @@
 # Three runs:
 #   1. --network none: check.py runs inside the service's network namespace. The service has no network at all, so
 #      a passing run proves it needs none (no model download, no telemetry wait) and has no way to send anything out.
+#      PDFs are switched on here (OCRBLAZE_PDF_MAX_BYTES): pages, refusals and hostile files, drawn in the sandboxed
+#      child under these same limits (pids, no new privileges); its memory counts in the peak below.
 #   2. bridge network, port published on 127.0.0.1 only: check.py runs through the published port, then the
 #      container's socket table is checked for any connection that is not to the service port.
 #   3. --network none, no token configured: fail closed (health not ready, every /ocr, /rotate and /crop refused).
@@ -53,9 +55,10 @@ no_text_in_log() {
 
 if [[ $RUNS == *" 1 "* ]]; then
 echo "== 1. no network at all, check from inside the service's network namespace"
-"$DOCKER" run -d --name "$NAME" "${HARDEN[@]}" --network none -e OCRBLAZE_SERVICE_TOKEN "$IMAGE" >/dev/null
+"$DOCKER" run -d --name "$NAME" "${HARDEN[@]}" --network none -e OCRBLAZE_SERVICE_TOKEN \
+  -e OCRBLAZE_PDF_MAX_BYTES=4194304 "$IMAGE" >/dev/null
 wait_up 200
-beside env OCRBLAZE_CHECK_INSIDE=1 python -I -B /check/check.py http://127.0.0.1:8868
+beside env OCRBLAZE_CHECK_INSIDE=1 OCRBLAZE_CHECK_PDF=1 python -I -B /check/check.py http://127.0.0.1:8868
 no_text_in_log
 echo "--- container log (request id, method, path, rotation, status, size, times only):"
 "$DOCKER" logs "$NAME" 2>&1 | tail -n 40

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+Scanned PDF pages, read directly.
+
+- `/ocr?page=N` with `application/pdf` reads page N (from 1) of a PDF and adds `page` and `pages` to the answer.
+  Off unless `OCRBLAZE_PDF_MAX_BYTES` is set (default 0: PDFs refused with 415, as before).
+- The page is drawn at 300 dpi (long side capped at `OCRBLAZE_MAX_SIDE`) by hayro 0.8, in a child process that caps
+  its memory (`OCRBLAZE_PDF_MEMORY_MB`, 512), CPU time, files and processes and, on Linux, runs under a seccomp
+  filter allowing only read, write, memory and exit. The server kills it at `OCRBLAZE_PDF_TIMEOUT_S` (20). A hostile
+  or broken PDF costs that page (400 `bad_pdf`, `encrypted_pdf`, `empty_page`, `pdf_too_slow`, `unreadable_pdf`),
+  never the server.
+- New `pdf` cargo feature (Rust 1.92+); the image and CI build with it.
+- Contract check: JPEG and fax G4 scans inside PDFs, page refusals, an image bomb and a self-drawing form.
+- Measured on 90 real scanned pages (UNLV): read as PDF or as PNG, 1.6% of characters wrong both ways; drawing
+  median 80 ms, at most 1.34 s; server peak 104 MiB.
+
 ## 0.2.0 (2026-12-05)
 
 Exact on every CPU the reference runs on, not only on arm64.

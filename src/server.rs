@@ -27,6 +27,8 @@ const CROP_MAX_REDACT: usize = 32;
 const CROP_MAX_BOXES: usize = 16;
 const CROP_PAD_MIN: i64 = 4;
 const TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
+const PDF: &str = "application/pdf";
+const MAX_PAGE_DIGITS: usize = 5;
 const ROUTES: [&str; 5] = ["/health", "/ocr", "/rotate", "/crop", "/line"];
 const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n\
 Content-Length: 17\r\nConnection: close\r\n\r\n{\"error\": \"busy\"}";
@@ -73,6 +75,11 @@ pub trait Backend: Send + Sync + 'static {
     /// (relative to `rect`, clipped, non-empty) with black, then if wider than 640 px resize with INTER_AREA to
     /// (640, max(1, int(h * (640 / w)))), and encode PNG (failure is 500 internal). Under the decoding lock.
     fn crop_png(&self, page: &Self::Page, rect: [u32; 4], redact: &[[u32; 4]]) -> Result<Vec<u8>, OcrError>;
+    /// Page `page` (from 1) of a PDF, as decode() gives a picture (capped, then turned), and the document's page
+    /// count. Only /ocr takes PDFs, and only with OCRBLAZE_PDF_MAX_BYTES set. Under the decoding lock.
+    fn decode_pdf(&self, _body: &[u8], _page: usize, _quarter: i32) -> Result<(Self::Page, usize), OcrError> {
+        Err(OcrError::new(415, "unsupported_type"))
+    }
 }
 
 // ---------------------------------------------------------------- settings (env, parsed like Python int()/float())
@@ -139,6 +146,7 @@ struct Settings {
     max_side: i64,
     det_max_side: i64,
     max_bytes: i64,
+    pdf_max_bytes: i64,
     max_pixels: i64,
     header_s: f64,
     body_s: f64,
@@ -166,6 +174,7 @@ impl Settings {
             max_side: env_int("OCRBLAZE_MAX_SIDE", 2000),
             det_max_side: env_int("OCRBLAZE_DET_MAX_SIDE", 0),
             max_bytes: env_int("OCRBLAZE_MAX_BYTES", 4 * 1024 * 1024),
+            pdf_max_bytes: env_int("OCRBLAZE_PDF_MAX_BYTES", 0), // 0: PDFs refused (415)
             max_pixels: env_int("OCRBLAZE_MAX_PIXELS", 4_500_000),
             header_s: env_float("OCRBLAZE_HEADER_TIMEOUT_S", 5.0),
             body_s: env_float("OCRBLAZE_BODY_TIMEOUT_S", 5.0),
@@ -994,9 +1003,11 @@ impl<B: Backend> Conn<'_, B> {
     }
 
     /// The declared page type and body length, checked before the body is read: 415, then 411, then 400, 413.
-    fn type_and_length(&self, h: &Headers) -> Result<(&'static str, usize), Fail> {
+    /// `pdf`: this call may send a PDF (/ocr with ?page=N, OCRBLAZE_PDF_MAX_BYTES set), its own size limit.
+    fn type_and_length(&self, h: &Headers, pdf: bool) -> Result<(&'static str, usize), Fail> {
         let ctype = py_lower(py_strip(h.get("Content-Type").unwrap_or("").split(';').next().unwrap_or("")));
-        let Some(ctype) = TYPES.into_iter().find(|t| *t == ctype) else {
+        let pdf = pdf && self.c.s.pdf_max_bytes > 0 && ctype == PDF;
+        let Some(ctype) = TYPES.into_iter().chain(pdf.then_some(PDF)).find(|t| *t == ctype) else {
             return Err(OcrError::new(415, "unsupported_type").into());
         };
         let length = h.get("Content-Length");
@@ -1007,7 +1018,7 @@ impl<B: Backend> Conn<'_, B> {
         if length == 0 {
             return Err(OcrError::new(400, "bad_image").into());
         }
-        if length as i128 > self.c.s.max_bytes as i128 {
+        if length as i128 > if pdf { self.c.s.pdf_max_bytes } else { self.c.s.max_bytes } as i128 {
             return Err(OcrError::new(413, "too_large").into());
         }
         Ok((ctype, length as usize))
@@ -1042,7 +1053,7 @@ impl<B: Backend> Conn<'_, B> {
         if self.sock.shutdown(Shutdown::Write).is_err() {
             return;
         }
-        let (until, mut budget) = (after(DRAIN_S), 2 * self.c.s.max_bytes);
+        let (until, mut budget) = (after(DRAIN_S), 2 * self.c.s.max_bytes.max(self.c.s.pdf_max_bytes));
         let mut chunk = vec![0u8; 65536];
         while budget > 0 {
             let Some(wait) = left(until) else { break };
@@ -1059,9 +1070,12 @@ impl<B: Backend> Conn<'_, B> {
     fn wait(&self, s: &Arc<Sem>, until: Instant) -> Result<Permit, Fail> {
         acquire(s, Some(until)).ok_or(Fail::Ocr(E_BUSY))
     }
-    fn decoded(&self, body: &[u8], ctype: &str, until: Instant, quarter: i32) -> Result<B::Page, Fail> {
+    fn decoded(&self, body: &[u8], src: Src, until: Instant, quarter: i32) -> Result<B::Page, Fail> {
         let _lock = self.wait(&self.c.decoding, until)?;
-        Ok(self.c.b.decode(body, ctype, quarter)?)
+        Ok(match src {
+            Src::Image(ctype) => self.c.b.decode(body, ctype, quarter)?,
+            Src::Pdf(page) => self.c.b.decode_pdf(body, page, quarter)?.0,
+        })
     }
     /// The engine, and the page to read with it. A page that has to queue waits as its upload (a fraction of its
     /// pixels: up to four wait at once) and is decoded again, to the same pixels, when its turn comes.
@@ -1069,7 +1083,7 @@ impl<B: Backend> Conn<'_, B> {
         &self,
         page: B::Page,
         body: Vec<u8>,
-        ctype: &str,
+        src: Src,
         until: Instant,
         quarter: i32,
     ) -> Result<(Permit, B::Page), Fail> {
@@ -1079,7 +1093,7 @@ impl<B: Backend> Conn<'_, B> {
         drop(page);
         let p = self.wait(&self.c.engine, until)?;
         // the engine is held: the re-decode gets its own wait, so a spent deadline can't turn a served page into busy
-        Ok((p, self.decoded(&body, ctype, after(self.c.s.queue_s), quarter)?))
+        Ok((p, self.decoded(&body, src, after(self.c.s.queue_s), quarter)?))
     }
 
     /// /ocr and /rotate. Both waits share one deadline: OCRBLAZE_QUEUE_WAIT_S from the end of the upload.
@@ -1092,18 +1106,30 @@ impl<B: Backend> Conn<'_, B> {
         rid: &str,
         started: Instant,
     ) -> Result<(), Fail> {
-        let quarter = Self::quarter(st, route, query)?;
-        let (ctype, length) = self.type_and_length(h)?;
+        let (query, pdf_page) = if route == "/ocr" { split_page(query)? } else { (query.to_string(), None) };
+        let quarter = Self::quarter(st, route, &query)?;
+        let (ctype, length) = self.type_and_length(h, pdf_page.is_some())?;
+        let src = match pdf_page {
+            Some(n) if ctype == PDF => Src::Pdf(n),
+            None => Src::Image(ctype),
+            Some(_) => return Err(OcrError::new(400, "bad_page").into()), // ?page= on a picture
+        };
         st.pending = Some(acquire(&self.c.pending, None).ok_or(E_BUSY)?);
         let body = self.read_body(st, length)?;
         let until = after(self.c.s.queue_s);
-        let page = self.decoded(&body, ctype, until, quarter)?;
+        let (page, pages) = {
+            let _lock = self.wait(&self.c.decoding, until)?;
+            match src {
+                Src::Image(ctype) => (self.c.b.decode(&body, ctype, quarter)?, 0),
+                Src::Pdf(n) => self.c.b.decode_pdf(&body, n, quarter)?,
+            }
+        };
         if route == "/rotate" {
             drop(body);
             let jpeg = self.c.b.rotated_jpeg(&page)?; // no engine wait
             return self.send_ok(st, &jpeg, "image/jpeg", rid);
         }
-        let (_engine, page) = self.engine(page, body, ctype, until, quarter)?;
+        let (_engine, page) = self.engine(page, body, src, until, quarter)?;
         let lines = {
             let t = Instant::now();
             let lines = self.c.b.read(&page)?;
@@ -1124,8 +1150,12 @@ impl<B: Backend> Conn<'_, B> {
                 )
             })
             .collect();
+        let of = match src {
+            Src::Pdf(n) => format!(", \"page\": {n}, \"pages\": {pages}"),
+            Src::Image(_) => String::new(),
+        };
         let body = format!(
-            "{{\"lines\": [{}], \"width\": {w}, \"height\": {h}, \"model\": {}, \"latency_ms\": {}}}",
+            "{{\"lines\": [{}], \"width\": {w}, \"height\": {h}{of}, \"model\": {}, \"latency_ms\": {}}}",
             lines.join(", "),
             js(model_id(), false),
             ms(started)
@@ -1137,7 +1167,7 @@ impl<B: Backend> Conn<'_, B> {
     /// Crops wait apart from pages (OCRBLAZE_CROP_MAX_PENDING), so a burst of crops can't make page reads answer busy.
     fn crop(&mut self, st: &mut St, query: &str, h: &Headers, rid: &str) -> Result<(), Fail> {
         let (boxes, redact) = crop_geometry(query)?;
-        let (ctype, length) = self.type_and_length(h)?;
+        let (ctype, length) = self.type_and_length(h, false)?;
         st.pending = Some(acquire(&self.c.crop_pending, None).ok_or(E_BUSY)?);
         let body = self.read_body(st, length)?;
         let until = after(self.c.s.queue_s);
@@ -1171,16 +1201,16 @@ impl<B: Backend> Conn<'_, B> {
     /// /line: decode as /ocr does, cut the box with a quarter of its height around it, read it with the recogniser.
     fn line(&mut self, st: &mut St, query: &str, h: &Headers, rid: &str) -> Result<(), Fail> {
         let b = line_geometry(query)?;
-        let (ctype, length) = self.type_and_length(h)?;
+        let (ctype, length) = self.type_and_length(h, false)?;
         st.pending = Some(acquire(&self.c.pending, None).ok_or(E_BUSY)?);
         let body = self.read_body(st, length)?;
         let until = after(self.c.s.queue_s);
-        let page = self.decoded(&body, ctype, until, 0)?;
+        let page = self.decoded(&body, Src::Image(ctype), until, 0)?;
         // LINE_PAD 0.25: measured on real scans (0.15 to 0.35 kept the vowel sign above or below the line)
         let pad = CROP_PAD_MIN.max(((b[3] - b[1]) as f64 * 0.25).round_ties_even() as i64);
         let r = clip(b, pad, self.c.b.dims(&page))?;
         let (text, score) = {
-            let (_engine, page) = self.engine(page, body, ctype, until, 0)?;
+            let (_engine, page) = self.engine(page, body, Src::Image(ctype), until, 0)?;
             self.c.b.line(&page, u32s(r))?
         };
         let body = format!(
@@ -1194,6 +1224,30 @@ impl<B: Backend> Conn<'_, B> {
 }
 
 const JSON: &str = "application/json; charset=utf-8";
+
+/// What a body is: a picture of a declared type, or one page (from 1) of a PDF.
+#[derive(Clone, Copy)]
+enum Src {
+    Image(&'static str),
+    Pdf(usize),
+}
+
+/// /ocr's query without its `page=N` (1 to 99999), and N. Twice, empty, zero or not digits: 400 bad_page.
+fn split_page(query: &str) -> Result<(String, Option<usize>), Fail> {
+    let (pages, rest): (Vec<&str>, Vec<&str>) = query.split('&').partition(|p| p.starts_with("page="));
+    let page = match pages.as_slice() {
+        [] => return Ok((query.to_string(), None)),
+        [p] => &p[5..],
+        _ => return Err(OcrError::new(400, "bad_page").into()),
+    };
+    if page.is_empty() || page.len() > MAX_PAGE_DIGITS || !page.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(OcrError::new(400, "bad_page").into());
+    }
+    match page.parse::<usize>() {
+        Ok(n) if n > 0 => Ok((rest.join("&"), Some(n))),
+        _ => Err(OcrError::new(400, "bad_page").into()),
+    }
+}
 
 fn connection<B: Backend>(c: &Ctx<B>, sock: TcpStream) {
     set_timeout(&sock, secs(c.s.io_s)); // every socket read and write unless a phase sets less
@@ -1373,6 +1427,19 @@ mod tests {
         assert!(crop_geometry("box=1,1,5,5&redact=").is_ok());
         assert!(crop_geometry("box=1,1,5,5&redact=1,1,2,2&redact=").is_err());
         assert!(line_geometry("box=1,1,5,5&box=1,1,5,5").is_err());
+    }
+
+    #[test]
+    fn pdf_page_query() {
+        let ok = |q: &str| split_page(q).ok();
+        assert_eq!(ok(""), Some((String::new(), None)));
+        assert_eq!(ok("rotate=90"), Some(("rotate=90".into(), None)));
+        assert_eq!(ok("page=3"), Some((String::new(), Some(3))));
+        assert_eq!(ok("page=12&rotate=180"), Some(("rotate=180".into(), Some(12))));
+        assert_eq!(ok("rotate=270&page=1"), Some(("rotate=270".into(), Some(1))));
+        for bad in ["page=", "page=0", "page=-1", "page=1.5", "page=100000", "page=1&page=2", "page=%31"] {
+            assert!(ok(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

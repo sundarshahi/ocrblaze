@@ -48,6 +48,11 @@ libwebp (BSD 3-Clause)
   src/decode_c/include/webp/ are libwebp's headers, with their notices; the licence and patent grant are in
   src/decode_c/include/webp/COPYING and PATENTS.
 
+hayro 0.8 (Apache License 2.0 or MIT) and its dependencies
+  Copyright (c) Laurenz Stampfl. https://github.com/LaurenzV/hayro
+  Compiled into the server with the `pdf` feature to draw PDF pages. Its dependencies are under Apache-2.0, MIT,
+  BSD 3-Clause, Zlib or Unicode-3.0 licences (Cargo.lock lists them).
+
 ONNX Runtime (MIT)
   Copyright (c) Microsoft Corporation. https://github.com/microsoft/onnxruntime
   Linked (download-binaries) or loaded at run time (load-dynamic, and the Docker image), not included in the source.

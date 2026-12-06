@@ -1,6 +1,6 @@
 [package]
 name = "ocrblaze"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -23,11 +23,16 @@ load-dynamic = ["ort/load-dynamic"]
 decode = ["dep:miniz_oxide", "dep:cc"]
 # The HTTP server (src/main.rs).
 server = ["decode", "dep:libc"]
+# PDF pages on /ocr (?page=N), turned into pixels by hayro in a locked-down child process. Needs Rust 1.92
+# (hayro's own minimum); without it ocrblaze still builds on 1.85.
+pdf = ["server", "dep:hayro"]
 
 [dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"] }
 miniz_oxide = { version = "0.8", optional = true }
 libc = { version = "0.2", optional = true }
+# embed-cmaps (CJK text maps, brotli) left out: scanned pages are pictures, and text PDFs are read by the caller
+hayro = { version = "0.8", optional = true, default-features = false, features = ["embed-fonts", "simd"] }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
