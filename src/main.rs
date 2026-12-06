@@ -1,6 +1,9 @@
 //! ocrblaze: the HTTP OCR server (README.md, "Server"). Settings are OCRBLAZE_* environment variables.
 use std::sync::Mutex;
 
+#[cfg(feature = "pdf")]
+mod sandbox;
+
 use ocrblaze::{
     cvimg, decode,
     server::{self, env_int, js, Backend, Line, OcrError},
@@ -14,7 +17,7 @@ const HELP: &str = "ocrblaze: PaddleOCR (PP-OCRv5) over HTTP
 Usage:
   ocrblaze                 serve (settings: OCRBLAZE_* environment variables, README.md)
   ocrblaze --health        exit 0 if this machine's server answers GET /health with 200
-  ocrblaze --bench FILE..  read each page once, print one JSON line per page (size, ms, memory, lines)
+  ocrblaze --bench FILE..  read each page once (a PDF: page 1), print one JSON line per page (size, ms, memory, lines)
   ocrblaze --memory-peak   print this container's cgroup memory peak in bytes
   ocrblaze --help | --version";
 
@@ -22,6 +25,8 @@ struct Server {
     ocr: Mutex<Ocr>,
     max_side: usize,
     max_pixels: u64,
+    #[cfg(feature = "pdf")]
+    pdf: sandbox::Limits,
 }
 
 impl Server {
@@ -56,6 +61,8 @@ impl Server {
             ocr: Mutex::new(ocr),
             max_side: env_int("OCRBLAZE_MAX_SIDE", 2000) as usize,
             max_pixels: env_int("OCRBLAZE_MAX_PIXELS", 4_500_000) as u64,
+            #[cfg(feature = "pdf")]
+            pdf: sandbox::Limits::from_env(),
         }
     }
 
@@ -151,6 +158,14 @@ impl Backend for Server {
         trim();
         Ok(png)
     }
+
+    /// The page is drawn by a child process (sandbox.rs), already capped to OCRBLAZE_MAX_SIDE; then turned.
+    #[cfg(feature = "pdf")]
+    fn decode_pdf(&self, body: &[u8], page: usize, quarter: i32) -> Result<(Img, usize), OcrError> {
+        let (img, pages) = sandbox::render(body, page, self.max_side, &self.pdf)?;
+        trim();
+        Ok((rot90(img, quarter), pages))
+    }
 }
 
 /// Hands the heap's free memory back to the OS: a page's buffers (tens of MB) are freed in an order malloc's
@@ -174,6 +189,8 @@ fn main() {
             Err(e) => fatal(&format!("cgroup v2 memory.peak: {e}")),
         },
         Some("--bench") if args.len() > 2 => return bench(&args[2..]),
+        #[cfg(feature = "pdf")]
+        Some(sandbox::FLAG) => sandbox::child(&args[2..]), // the server's own child: one PDF page, locked down
         Some(a) => {
             eprintln!("unknown argument {a:?}\n\n{HELP}");
             std::process::exit(2)
@@ -200,19 +217,30 @@ fn health() -> i32 {
     }
 }
 
-/// One JSON line per page: its size, how long the read took, and its lines; the cgroup peak when there is one.
+/// One JSON line per page (a PDF: its first page): its size, how long the decode and the read took, and its lines; the cgroup peak when there is one.
 /// OCRBLAZE_BENCH_CHANNEL=red reads each page as /ocr?channel=red does.
 fn bench(files: &[String]) {
     let srv = Server::load();
     let red = std::env::var("OCRBLAZE_BENCH_CHANNEL").is_ok_and(|c| c == "red");
     for f in files {
         let body = std::fs::read(f).unwrap_or_else(|e| fatal(&format!("{f}: {e}")));
-        let ctype = match f.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        let ext = f.rsplit('.').next().map(str::to_ascii_lowercase);
+        let ctype = match ext.as_deref() {
             Some("png") => "image/png",
             Some("webp") => "image/webp",
             _ => "image/jpeg",
         };
-        let page = srv.decode(&body, ctype, 0).unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
+        let t = std::time::Instant::now();
+        #[cfg(feature = "pdf")]
+        let page = if ext.as_deref() == Some("pdf") {
+            srv.decode_pdf(&body, 1, 0).map(|p| p.0)
+        } else {
+            srv.decode(&body, ctype, 0)
+        };
+        #[cfg(not(feature = "pdf"))]
+        let page = srv.decode(&body, ctype, 0);
+        let page = page.unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
+        let decode_ms = t.elapsed().as_millis();
         let t = std::time::Instant::now();
         let lines = srv.read(&page, red).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
         let ms = t.elapsed().as_millis();
@@ -221,7 +249,7 @@ fn bench(files: &[String]) {
         let peak =
             std::fs::read_to_string("/sys/fs/cgroup/memory.peak").ok().and_then(|s| s.trim().parse::<u64>().ok());
         println!(
-            "{{\"page\":{},\"w\":{},\"h\":{},\"ms\":{ms},\"peak_mib\":{},\"texts\":[{}],\"boxes\":[{}],\"scores\":{:?}}}",
+            "{{\"page\":{},\"w\":{},\"h\":{},\"decode_ms\":{decode_ms},\"ms\":{ms},\"peak_mib\":{},\"texts\":[{}],\"boxes\":[{}],\"scores\":{:?}}}",
             js(f.rsplit('/').next().unwrap_or(f), false),
             page.w,
             page.h,
