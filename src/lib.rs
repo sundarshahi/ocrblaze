@@ -247,7 +247,7 @@ impl Ocr {
         let mut warm = Img::new(256, 64, 3);
         warm.d.fill(255);
         warm.d[(20 * 256 + 40) * 3..(44 * 256 + 40) * 3].fill(0);
-        engine.read(&warm)?;
+        engine.read(&warm, false)?;
         engine.line(&warm)?;
         Ok(Ocr { engine })
     }
@@ -256,7 +256,7 @@ impl Ocr {
     /// rounded to 0.1 px) and its mean character confidence (rounded to 0.0001). Lines that are only whitespace are
     /// dropped.
     pub fn read(&mut self, page: &Image) -> Result<Vec<Line>, Error> {
-        Ok(self.engine.read(&checked(page)?.to_bgr())?)
+        Ok(self.engine.read(&checked(page)?.to_bgr(), false)?)
     }
 
     /// The recogniser alone on an image that holds one line of text: (text, confidence rounded to 0.0001).
@@ -264,10 +264,10 @@ impl Ocr {
         Ok(self.engine.line(&checked(line)?.to_bgr())?)
     }
 
-    /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy.
+    /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy; `red` as `/ocr?channel=red`.
     #[doc(hidden)]
-    pub fn read_bgr(&mut self, page: &Img) -> ort::Result<Vec<Line>> {
-        self.engine.read(page)
+    pub fn read_bgr(&mut self, page: &Img, red: bool) -> ort::Result<Vec<Line>> {
+        self.engine.read(page, red)
     }
 
     #[doc(hidden)]

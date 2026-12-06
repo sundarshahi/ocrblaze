@@ -62,10 +62,9 @@ pub trait Backend: Send + Sync + 'static {
     fn decode(&self, body: &[u8], ctype: &str, quarter: i32) -> Result<Self::Page, OcrError>;
     /// (width, height) of the decoded, capped, turned page.
     fn dims(&self, page: &Self::Page) -> (usize, usize);
-    /// `/ocr?channel=red`: the page's red channel alone, in place, so print in yellow or red is gone before the read.
-    fn red(&self, page: &mut Self::Page);
     /// The engine on the whole page. The server holds the engine lock: one read/line call at a time.
-    fn read(&self, page: &Self::Page) -> Result<Vec<Line>, OcrError>;
+    /// `red` (`/ocr?channel=red`): the text finder sees the page's red channel alone; lines are read from the page.
+    fn read(&self, page: &Self::Page, red: bool) -> Result<Vec<Line>, OcrError>;
     /// The recogniser alone on `rect` (x0, y0, x1, y1): line_crop's rectangle, already padded and clipped by the
     /// server. ("", 0.0) when nothing is read; the score already rounded to 4 digits. Under the engine lock.
     fn line(&self, page: &Self::Page, rect: [u32; 4]) -> Result<(String, f64), OcrError>;
@@ -1118,13 +1117,10 @@ impl<B: Backend> Conn<'_, B> {
             let jpeg = self.c.b.rotated_jpeg(&page)?; // no engine wait
             return self.send_ok(st, &jpeg, "image/jpeg", rid);
         }
-        let (_engine, mut page) = self.engine(page, body, ctype, until, quarter)?;
-        if red {
-            self.c.b.red(&mut page);
-        }
+        let (_engine, page) = self.engine(page, body, ctype, until, quarter)?;
         let lines = {
             let t = Instant::now();
-            let lines = self.c.b.read(&page)?;
+            let lines = self.c.b.read(&page, red)?;
             st.page_ms = Some(ms(t));
             lines
         };

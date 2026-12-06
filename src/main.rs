@@ -117,12 +117,8 @@ impl Backend for Server {
         (p.w, p.h)
     }
 
-    fn red(&self, p: &mut Img) {
-        p.red_only()
-    }
-
-    fn read(&self, p: &Img) -> Result<Vec<Line>, OcrError> {
-        let lines = self.ocr().read_bgr(p).map_err(|_| INTERNAL);
+    fn read(&self, p: &Img, red: bool) -> Result<Vec<Line>, OcrError> {
+        let lines = self.ocr().read_bgr(p, red).map_err(|_| INTERNAL);
         trim();
         let lines = lines?;
         Ok(lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect())
@@ -216,12 +212,9 @@ fn bench(files: &[String]) {
             Some("webp") => "image/webp",
             _ => "image/jpeg",
         };
-        let mut page = srv.decode(&body, ctype, 0).unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
-        if red {
-            srv.red(&mut page);
-        }
+        let page = srv.decode(&body, ctype, 0).unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
         let t = std::time::Instant::now();
-        let lines = srv.read(&page).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
+        let lines = srv.read(&page, red).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
         let ms = t.elapsed().as_millis();
         let texts: Vec<String> = lines.iter().map(|l| js(&l.text, false)).collect();
         let boxes: Vec<String> = lines.iter().map(|l| format!("{:?}", l.bx)).collect();

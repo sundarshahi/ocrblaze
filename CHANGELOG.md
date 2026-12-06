@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-06)
 
-- `/ocr?channel=red` (off unless asked for): reads the page's red channel alone, so background print in yellow or
-  red is not read as text. Text printed in red is lost with it. `--bench` takes it as `OCRBLAZE_BENCH_CHANNEL=red`.
-  Every answer without it is unchanged.
+- `/ocr?channel=red` (off unless asked for): the text finder sees the page's red channel alone, so background print
+  in yellow or red is not found as text; the lines it finds are read from the page as sent. Text printed in red is
+  faint to the finder and may be missed. `--bench` takes it as `OCRBLAZE_BENCH_CHANNEL=red`. Every answer without
+  it is unchanged.
+- Models unchanged: the v0.1.0 model release still applies.
 
 ## 0.2.0 (2026-12-05)
 

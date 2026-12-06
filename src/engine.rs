@@ -76,10 +76,17 @@ fn pad(img: Cow<'_, Img>) -> (Cow<'_, Img>, usize) {
 
 impl Engine {
     /// The page's lines: text, box in the page's pixels (rounded to 0.1 like the Python reference), score (rounded to 0.0001).
-    pub fn read(&mut self, page: &Img) -> ort::Result<Vec<Line>> {
+    /// `red`: the detector sees the page's red channel alone; the lines are still cut from the page as it is.
+    pub fn read(&mut self, page: &Img, red: bool) -> ort::Result<Vec<Line>> {
         let (img, ratio_h, ratio_w) = bounds(page);
         let (img, top) = pad(img);
-        let boxes = self.detect(&img)?;
+        let boxes = if red {
+            let mut finder = img.clone().into_owned();
+            finder.red_only();
+            self.detect(&finder)?
+        } else {
+            self.detect(&img)?
+        };
         if boxes.is_empty() {
             return Ok(vec![]);
         }

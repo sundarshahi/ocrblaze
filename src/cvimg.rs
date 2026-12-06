@@ -18,7 +18,7 @@ impl Img {
         Img { w, h, c, d: vec![0; w * h * c] }
     }
 
-    /// A BGR page's red channel in all three: print in yellow or red turns white, black stays (`/ocr?channel=red`).
+    /// A BGR page's red channel in all three: print in yellow or red turns white, black stays (`/ocr?channel=red`'s finder).
     pub fn red_only(&mut self) {
         for p in self.d.chunks_exact_mut(3) {
             p[0] = p[2];

@@ -119,8 +119,7 @@ impl Backend for Mock {
     fn dims(&self, p: &Page) -> (usize, usize) {
         (p.w, p.h)
     }
-    fn red(&self, _: &mut Page) {} // a mock page has no pixels
-    fn read(&self, p: &Page) -> Result<Vec<Line>, OcrError> {
+    fn read(&self, p: &Page, _red: bool) -> Result<Vec<Line>, OcrError> {
         thread::sleep(Duration::from_millis(self.read_ms));
         assert!((p.w, p.h) != (16, 16), "mock engine bug");
         if (p.w, p.h, p.turns) != (900, 1300, 0) {
@@ -134,7 +133,7 @@ impl Backend for Mock {
             let (cx, cy) = ((l.bx[0][0] + l.bx[2][0]) / 2.0, (l.bx[0][1] + l.bx[2][1]) / 2.0);
             (r[0] as f64..r[2] as f64).contains(&cx) && (r[1] as f64..r[3] as f64).contains(&cy)
         };
-        let found = self.read(p)?.into_iter().find(inside);
+        let found = self.read(p, false)?.into_iter().find(inside);
         Ok(found.map_or((String::new(), 0.0), |l| (l.text, l.score)))
     }
     fn rotated_jpeg(&self, p: &Page) -> Result<Vec<u8>, OcrError> {
