@@ -117,6 +117,10 @@ impl Backend for Server {
         (p.w, p.h)
     }
 
+    fn red(&self, p: &mut Img) {
+        p.red_only()
+    }
+
     fn read(&self, p: &Img) -> Result<Vec<Line>, OcrError> {
         let lines = self.ocr().read_bgr(p).map_err(|_| INTERNAL);
         trim();
@@ -201,8 +205,10 @@ fn health() -> i32 {
 }
 
 /// One JSON line per page: its size, how long the read took, and its lines; the cgroup peak when there is one.
+/// OCRBLAZE_BENCH_CHANNEL=red reads each page as /ocr?channel=red does.
 fn bench(files: &[String]) {
     let srv = Server::load();
+    let red = std::env::var("OCRBLAZE_BENCH_CHANNEL").is_ok_and(|c| c == "red");
     for f in files {
         let body = std::fs::read(f).unwrap_or_else(|e| fatal(&format!("{f}: {e}")));
         let ctype = match f.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
@@ -210,7 +216,10 @@ fn bench(files: &[String]) {
             Some("webp") => "image/webp",
             _ => "image/jpeg",
         };
-        let page = srv.decode(&body, ctype, 0).unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
+        let mut page = srv.decode(&body, ctype, 0).unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
+        if red {
+            srv.red(&mut page);
+        }
         let t = std::time::Instant::now();
         let lines = srv.read(&page).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
         let ms = t.elapsed().as_millis();

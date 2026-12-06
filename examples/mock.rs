@@ -119,6 +119,7 @@ impl Backend for Mock {
     fn dims(&self, p: &Page) -> (usize, usize) {
         (p.w, p.h)
     }
+    fn red(&self, _: &mut Page) {} // a mock page has no pixels
     fn read(&self, p: &Page) -> Result<Vec<Line>, OcrError> {
         thread::sleep(Duration::from_millis(self.read_ms));
         assert!((p.w, p.h) != (16, 16), "mock engine bug");

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `/ocr?channel=red` (off unless asked for): reads the page's red channel alone, so background print in yellow or
+  red is not read as text. Text printed in red is lost with it. `--bench` takes it as `OCRBLAZE_BENCH_CHANNEL=red`.
+  Every answer without it is unchanged.
+
 ## 0.2.0 (2026-12-05)
 
 Exact on every CPU the reference runs on, not only on arm64.

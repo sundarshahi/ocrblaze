@@ -302,4 +302,12 @@ mod tests {
         let img = Image::new(1, 1, vec![1, 2, 3]).unwrap();
         assert_eq!(img.to_bgr().d, vec![3, 2, 1]);
     }
+
+    #[test]
+    fn red_only_drops_yellow_and_red_print() {
+        // BGR: yellow, red, black, blue, white
+        let mut page = Img { w: 5, h: 1, c: 3, d: vec![0, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255] };
+        page.red_only();
+        assert_eq!(page.d, [255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255]);
+    }
 }
