@@ -247,7 +247,7 @@ impl Ocr {
         let mut warm = Img::new(256, 64, 3);
         warm.d.fill(255);
         warm.d[(20 * 256 + 40) * 3..(44 * 256 + 40) * 3].fill(0);
-        engine.read(&warm)?;
+        engine.read(&warm, false)?;
         engine.line(&warm)?;
         Ok(Ocr { engine })
     }
@@ -256,7 +256,7 @@ impl Ocr {
     /// rounded to 0.1 px) and its mean character confidence (rounded to 0.0001). Lines that are only whitespace are
     /// dropped.
     pub fn read(&mut self, page: &Image) -> Result<Vec<Line>, Error> {
-        Ok(self.engine.read(&checked(page)?.to_bgr())?)
+        Ok(self.engine.read(&checked(page)?.to_bgr(), false)?)
     }
 
     /// The recogniser alone on an image that holds one line of text: (text, confidence rounded to 0.0001).
@@ -264,10 +264,10 @@ impl Ocr {
         Ok(self.engine.line(&checked(line)?.to_bgr())?)
     }
 
-    /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy.
+    /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy; `red` as `/ocr?channel=red`.
     #[doc(hidden)]
-    pub fn read_bgr(&mut self, page: &Img) -> ort::Result<Vec<Line>> {
-        self.engine.read(page)
+    pub fn read_bgr(&mut self, page: &Img, red: bool) -> ort::Result<Vec<Line>> {
+        self.engine.read(page, red)
     }
 
     #[doc(hidden)]
@@ -301,5 +301,13 @@ mod tests {
     fn rgb_becomes_bgr() {
         let img = Image::new(1, 1, vec![1, 2, 3]).unwrap();
         assert_eq!(img.to_bgr().d, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn red_only_drops_yellow_and_red_print() {
+        // BGR: yellow, red, black, blue, white
+        let mut page = Img { w: 5, h: 1, c: 3, d: vec![0, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255] };
+        page.red_only();
+        assert_eq!(page.d, [255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255]);
     }
 }

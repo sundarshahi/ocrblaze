@@ -63,7 +63,8 @@ pub trait Backend: Send + Sync + 'static {
     /// (width, height) of the decoded, capped, turned page.
     fn dims(&self, page: &Self::Page) -> (usize, usize);
     /// The engine on the whole page. The server holds the engine lock: one read/line call at a time.
-    fn read(&self, page: &Self::Page) -> Result<Vec<Line>, OcrError>;
+    /// `red` (`/ocr?channel=red`): the text finder sees the page's red channel alone; lines are read from the page.
+    fn read(&self, page: &Self::Page, red: bool) -> Result<Vec<Line>, OcrError>;
     /// The recogniser alone on `rect` (x0, y0, x1, y1): line_crop's rectangle, already padded and clipped by the
     /// server. ("", 0.0) when nothing is read; the score already rounded to 4 digits. Under the engine lock.
     fn line(&self, page: &Self::Page, rect: [u32; 4]) -> Result<(String, f64), OcrError>;
@@ -993,6 +994,18 @@ impl<B: Backend> Conn<'_, B> {
         Ok(k)
     }
 
+    /// /ocr's `channel=red`, alone or beside `rotate=`: (the rest of the query, whether it was asked for).
+    fn channel<'q>(route: &str, query: &'q str) -> (&'q str, bool) {
+        if route != "/ocr" {
+            return (query, false);
+        }
+        let rest = match query {
+            "channel=red" => Some(""),
+            q => q.strip_suffix("&channel=red").or_else(|| q.strip_prefix("channel=red&")),
+        };
+        (rest.unwrap_or(query), rest.is_some())
+    }
+
     /// The declared page type and body length, checked before the body is read: 415, then 411, then 400, 413.
     fn type_and_length(&self, h: &Headers) -> Result<(&'static str, usize), Fail> {
         let ctype = py_lower(py_strip(h.get("Content-Type").unwrap_or("").split(';').next().unwrap_or("")));
@@ -1092,6 +1105,7 @@ impl<B: Backend> Conn<'_, B> {
         rid: &str,
         started: Instant,
     ) -> Result<(), Fail> {
+        let (query, red) = Self::channel(route, query);
         let quarter = Self::quarter(st, route, query)?;
         let (ctype, length) = self.type_and_length(h)?;
         st.pending = Some(acquire(&self.c.pending, None).ok_or(E_BUSY)?);
@@ -1106,7 +1120,7 @@ impl<B: Backend> Conn<'_, B> {
         let (_engine, page) = self.engine(page, body, ctype, until, quarter)?;
         let lines = {
             let t = Instant::now();
-            let lines = self.c.b.read(&page)?;
+            let lines = self.c.b.read(&page, red)?;
             st.page_ms = Some(ms(t));
             lines
         };

@@ -17,6 +17,14 @@ impl Img {
     pub fn new(w: usize, h: usize, c: usize) -> Img {
         Img { w, h, c, d: vec![0; w * h * c] }
     }
+
+    /// A BGR page's red channel in all three: print in yellow or red turns white, black stays (`/ocr?channel=red`'s finder).
+    pub fn red_only(&mut self) {
+        for p in self.d.chunks_exact_mut(3) {
+            p[0] = p[2];
+            p[1] = p[2];
+        }
+    }
 }
 
 // The aarch64 wheel's GCC -O3 contracts `a*b + c` into FMA (-ffp-contract=fast); every `gcc_fma` below is

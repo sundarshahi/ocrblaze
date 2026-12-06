@@ -9,7 +9,7 @@ It comes as:
 - **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
 - a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
 
-Status: 0.2.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
+Status: 0.3.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
 
 An independent project: not affiliated with or endorsed by PaddlePaddle or Baidu. It runs their published
 PP-OCRv5 models (Apache-2.0), converted to ONNX.
@@ -53,7 +53,7 @@ is refused.
 | Route | Query | Answer |
 |---|---|---|
 | `GET /health` | | `{"status": "ready"}` (200), or 503 with no token configured |
-| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise) | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}` |
+| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise), `channel=red` (optional) | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}` |
 | `POST /line` | `box=x0,y0,x1,y1` | `{"text", "score", "model"}`: the recogniser alone on that box (padded by a quarter of its height) |
 | `POST /crop` | `box=x0,y0,x1,y1` (repeat `box=` for several), `redact=x0,y0,x1,y1;...` (optional) | one box: a PNG; several: `{"crops": [base64 PNG, ...]}`. Padded by an eighth of the box height, at most 640 px wide; redacted areas black |
 | `POST /rotate` | `rotate=90\|180\|270` | the page turned, as a JPEG (quality 92) |
@@ -63,8 +63,14 @@ is applied and the long side is capped at 2000 px. Errors are JSON `{"error": "<
 `unauthorized`, 413 `too_large`, 415 `unsupported_type` / `type_mismatch`, 400 `bad_image` / `bad_dimensions` /
 `bad_rotate` / `bad_geometry`, 503 `busy` / `not_configured`. Each request writes one JSON log line to stderr with no page text.
 
+`channel=red` gives the text finder the page's red channel alone: print in yellow or red turns white, black print
+stays. The lines it finds are read from the page as sent. It is for pages whose coloured background print gets found
+as text (the yellow pattern of a Nepali citizenship certificate). Text printed in red, orange or pink is faint to the
+finder and may be missed, so it is off unless a request asks for it, and every other answer is unchanged.
+
 Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answers 200; the image's HEALTHCHECK),
-`--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines), `--memory-peak`.
+`--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines; with `OCRBLAZE_BENCH_CHANNEL=red`
+each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 
 ### Settings (environment)
 
@@ -92,7 +98,7 @@ Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answer
 
 ```toml
 [dependencies]
-ocrblaze = "0.2"
+ocrblaze = "0.3"
 ```
 
 ```rust
