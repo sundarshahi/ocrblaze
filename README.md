@@ -111,7 +111,7 @@ each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 
 ```toml
 [dependencies]
-ocrblaze = "0.3"
+ocrblaze = "0.4"
 ```
 
 ```rust

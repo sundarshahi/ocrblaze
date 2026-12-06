@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-06)
 
-Scanned PDF pages, read directly.
+Scanned PDF pages, read directly, and the red channel for the text finder (0.3.0, never published on its own).
 
 - `/ocr?page=N` with `application/pdf` reads page N (from 1) of a PDF and adds `page` and `pages` to the answer.
   Off unless `OCRBLAZE_PDF_MAX_BYTES` is set (default 0: PDFs refused with 415, as before).
@@ -16,7 +16,7 @@ Scanned PDF pages, read directly.
 - Measured on 90 real scanned pages (UNLV): read as PDF or as PNG, 1.6% of characters wrong both ways; drawing
   median 80 ms, at most 1.34 s; server peak 104 MiB.
 
-## 0.3.0 (2026-12-06)
+## 0.3.0 (not published; shipped in 0.4.0)
 
 - `/ocr?channel=red` (off unless asked for): the text finder sees the page's red channel alone, so background print
   in yellow or red is not found as text; the lines it finds are read from the page as sent. Text printed in red is
