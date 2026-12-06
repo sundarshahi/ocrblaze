@@ -89,7 +89,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
 COPY examples examples
 COPY tests tests
-RUN cargo build --release --locked --no-default-features --features server,load-dynamic --bin ocrblaze \
+RUN cargo build --release --locked --no-default-features --features server,load-dynamic,pdf --bin ocrblaze \
       --target "$(cat /target)" && cp "target/$(cat /target)/release/ocrblaze" /ocrblaze
 
 FROM ${RUNTIME_IMAGE} AS runtime

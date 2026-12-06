@@ -9,7 +9,7 @@ It comes as:
 - **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
 - a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
 
-Status: 0.2.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
+Status: 0.4.0 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
 
 An independent project: not affiliated with or endorsed by PaddlePaddle or Baidu. It runs their published
 PP-OCRv5 models (Apache-2.0), converted to ONNX.
@@ -53,7 +53,7 @@ is refused.
 | Route | Query | Answer |
 |---|---|---|
 | `GET /health` | | `{"status": "ready"}` (200), or 503 with no token configured |
-| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise) | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}` |
+| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"page", "pages"` for a PDF |
 | `POST /line` | `box=x0,y0,x1,y1` | `{"text", "score", "model"}`: the recogniser alone on that box (padded by a quarter of its height) |
 | `POST /crop` | `box=x0,y0,x1,y1` (repeat `box=` for several), `redact=x0,y0,x1,y1;...` (optional) | one box: a PNG; several: `{"crops": [base64 PNG, ...]}`. Padded by an eighth of the box height, at most 640 px wide; redacted areas black |
 | `POST /rotate` | `rotate=90\|180\|270` | the page turned, as a JPEG (quality 92) |
@@ -62,6 +62,16 @@ The body is the image: `image/jpeg`, `image/png` or `image/webp`, at most 4 MiB 
 is applied and the long side is capped at 2000 px. Errors are JSON `{"error": "<code>"}`. For example: 401
 `unauthorized`, 413 `too_large`, 415 `unsupported_type` / `type_mismatch`, 400 `bad_image` / `bad_dimensions` /
 `bad_rotate` / `bad_geometry`, 503 `busy` / `not_configured`. Each request writes one JSON log line to stderr with no page text.
+
+**PDF pages** (`pdf` feature, which the image has; off until `OCRBLAZE_PDF_MAX_BYTES` is set): `/ocr?page=N` with
+`application/pdf` reads one page, drawn at 300 dpi with its long side capped at `OCRBLAZE_MAX_SIDE`. It is meant for
+scanned pages; a PDF with a text layer is better read as text by the caller. The page is drawn by
+[hayro](https://github.com/LaurenzV/hayro) in a child process that first caps its own memory, CPU time, files and
+processes and, on Linux, keeps only read, write, memory and exit (seccomp: no open, no socket, no exec); the server
+kills it at `OCRBLAZE_PDF_TIMEOUT_S`. A PDF that loops, explodes or crashes the renderer costs that one page, never
+the server. Refusals are 400: `bad_page` (missing page, page 0, past the end, repeated), `bad_pdf`, `encrypted_pdf`,
+`empty_page`, `pdf_too_slow`, `unreadable_pdf` (the child ran out of memory or CPU, or crashed). A PDF without
+`page=` is 415, as on the other routes.
 
 Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answers 200; the image's HEALTHCHECK),
 `--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines), `--memory-peak`.
@@ -82,6 +92,9 @@ Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answer
 | `OCRBLAZE_MAX_SIDE` | `2000` | long side a page is scaled down to (INTER_AREA) |
 | `OCRBLAZE_MAX_PIXELS` | `4500000` | larger pages: 400 `bad_dimensions`, refused before decoding |
 | `OCRBLAZE_MAX_BYTES` | `4194304` | larger bodies: 413 |
+| `OCRBLAZE_PDF_MAX_BYTES` | `0` (PDFs refused, 415) | largest PDF `/ocr?page=N` takes; larger: 413 |
+| `OCRBLAZE_PDF_TIMEOUT_S` | `20` | the PDF child is killed after this (400 `pdf_too_slow`) |
+| `OCRBLAZE_PDF_MEMORY_MB` | `512` | the PDF child's address-space limit |
 | `OCRBLAZE_MAX_PENDING` / `OCRBLAZE_CROP_MAX_PENDING` | `4` / `4` | requests queued for the engine / for crops; more: 503 `busy` |
 | `OCRBLAZE_MAX_CONNECTIONS` | `16` | open connections; more: 503 `busy` |
 | `OCRBLAZE_QUEUE_WAIT_S` | `15` | longest wait in the queue before 503 `busy` |
@@ -128,6 +141,7 @@ against a pinned SHA-256 too.
 | `load-dynamic` | loads ONNX Runtime at run time from `ORT_DYLIB_PATH`. The image uses 1.31.1 |
 | `decode` | Pillow-exact JPEG/PNG/WebP decoding (`dlopen`s Pillow's libjpeg-turbo/libwebp builds) |
 | `server` | the `ocrblaze` binary (`--no-default-features --features server,load-dynamic`) |
+| `pdf` | PDF pages on `/ocr` (hayro 0.8, Rust 1.92+; the image builds with it) |
 
 **Parity is proven only on ONNX Runtime 1.31.1** (`load-dynamic`, as in the image). `download-binaries` gives
 1.31.0, which is expected to give the same answers but is not proven.
@@ -164,7 +178,10 @@ run.
 `check/check.sh` is the contract check for the image. It runs the image hardened (read-only, no capabilities,
 non-root, 1 GiB) in three ways: with no network at all, on a published port with a check that nothing connects
 out, and with no token (fail closed). It also fails if any recognised text reaches the log, or if the memory peak
-passes 300 MiB (500 MiB on x86_64, which runs the whole detector). CI runs it on every pull request and every push to main.
+passes 300 MiB (500 MiB on x86_64, which runs the whole detector). With PDFs switched on it reads JPEG and fax (G4)
+scans inside PDFs (same lines as the same page sent as a picture), and checks that an image bomb and a self-drawing
+form are refused within 25 s and the server still reads afterwards. CI runs it on every pull request and every push
+to main.
 
 ## Limits
 
@@ -189,6 +206,10 @@ passes 300 MiB (500 MiB on x86_64, which runs the whole detector). CI runs it on
 - **Decode:** the server decodes exactly as Pillow 13.0.0 does, by loading the libjpeg-turbo/libwebp builds that
   Pillow's wheel bundles (`OCRBLAZE_IMAGE_LIBS`). Other builds of those libraries may differ in the last bit.
 - **Text direction:** the angle classifier is off (as in the reference). Upright pages, or use `?rotate=`.
+- **PDF pages** are drawn by hayro, not by the reference's pipeline, so parity covers what happens after the page
+  is pixels. On 90 real scanned pages (UNLV) sent as a PDF and as a PNG, the reading was equally good (1.6% of
+  characters wrong both ways). One page per request; the sandbox is Linux-only in full (elsewhere: limits only, no
+  seccomp).
 
 ## Licence
 

@@ -80,6 +80,9 @@ pub mod engine;
     clippy::manual_div_ceil,
     clippy::too_many_arguments
 )]
+#[cfg(feature = "pdf")]
+#[doc(hidden)]
+pub mod pdf;
 #[doc(hidden)]
 pub mod py;
 #[cfg(feature = "server")]
