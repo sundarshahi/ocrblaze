@@ -53,7 +53,7 @@ is refused.
 | Route | Query | Answer |
 |---|---|---|
 | `GET /health` | | `{"status": "ready"}` (200), or 503 with no token configured |
-| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"page", "pages"` for a PDF |
+| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise), `channel=red` (optional); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"page", "pages"` for a PDF |
 | `POST /line` | `box=x0,y0,x1,y1` | `{"text", "score", "model"}`: the recogniser alone on that box (padded by a quarter of its height) |
 | `POST /crop` | `box=x0,y0,x1,y1` (repeat `box=` for several), `redact=x0,y0,x1,y1;...` (optional) | one box: a PNG; several: `{"crops": [base64 PNG, ...]}`. Padded by an eighth of the box height, at most 640 px wide; redacted areas black |
 | `POST /rotate` | `rotate=90\|180\|270` | the page turned, as a JPEG (quality 92) |
@@ -62,6 +62,11 @@ The body is the image: `image/jpeg`, `image/png` or `image/webp`, at most 4 MiB 
 is applied and the long side is capped at 2000 px. Errors are JSON `{"error": "<code>"}`. For example: 401
 `unauthorized`, 413 `too_large`, 415 `unsupported_type` / `type_mismatch`, 400 `bad_image` / `bad_dimensions` /
 `bad_rotate` / `bad_geometry`, 503 `busy` / `not_configured`. Each request writes one JSON log line to stderr with no page text.
+
+`channel=red` gives the text finder the page's red channel alone: print in yellow or red turns white, black print
+stays. The lines it finds are read from the page as sent. It is for pages whose coloured background print gets found
+as text (the yellow pattern of a Nepali citizenship certificate). Text printed in red, orange or pink is faint to the
+finder and may be missed, so it is off unless a request asks for it, and every other answer is unchanged.
 
 **PDF pages** (`pdf` feature, which the image has; off until `OCRBLAZE_PDF_MAX_BYTES` is set): `/ocr?page=N` with
 `application/pdf` reads one page, drawn at 300 dpi with its long side capped at `OCRBLAZE_MAX_SIDE`. It is meant for
@@ -74,7 +79,8 @@ the server. Refusals are 400: `bad_page` (missing page, page 0, past the end, re
 `page=` is 415, as on the other routes.
 
 Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answers 200; the image's HEALTHCHECK),
-`--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines), `--memory-peak`.
+`--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines; with `OCRBLAZE_BENCH_CHANNEL=red`
+each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 
 ### Settings (environment)
 
@@ -105,7 +111,7 @@ Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answer
 
 ```toml
 [dependencies]
-ocrblaze = "0.2"
+ocrblaze = "0.3"
 ```
 
 ```rust

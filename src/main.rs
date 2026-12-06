@@ -124,8 +124,8 @@ impl Backend for Server {
         (p.w, p.h)
     }
 
-    fn read(&self, p: &Img) -> Result<Vec<Line>, OcrError> {
-        let lines = self.ocr().read_bgr(p).map_err(|_| INTERNAL);
+    fn read(&self, p: &Img, red: bool) -> Result<Vec<Line>, OcrError> {
+        let lines = self.ocr().read_bgr(p, red).map_err(|_| INTERNAL);
         trim();
         let lines = lines?;
         Ok(lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect())
@@ -218,8 +218,10 @@ fn health() -> i32 {
 }
 
 /// One JSON line per page (a PDF: its first page): its size, how long the decode and the read took, and its lines; the cgroup peak when there is one.
+/// OCRBLAZE_BENCH_CHANNEL=red reads each page as /ocr?channel=red does.
 fn bench(files: &[String]) {
     let srv = Server::load();
+    let red = std::env::var("OCRBLAZE_BENCH_CHANNEL").is_ok_and(|c| c == "red");
     for f in files {
         let body = std::fs::read(f).unwrap_or_else(|e| fatal(&format!("{f}: {e}")));
         let ext = f.rsplit('.').next().map(str::to_ascii_lowercase);
@@ -240,7 +242,7 @@ fn bench(files: &[String]) {
         let page = page.unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
         let decode_ms = t.elapsed().as_millis();
         let t = std::time::Instant::now();
-        let lines = srv.read(&page).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
+        let lines = srv.read(&page, red).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
         let ms = t.elapsed().as_millis();
         let texts: Vec<String> = lines.iter().map(|l| js(&l.text, false)).collect();
         let boxes: Vec<String> = lines.iter().map(|l| format!("{:?}", l.bx)).collect();

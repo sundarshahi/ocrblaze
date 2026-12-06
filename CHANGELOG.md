@@ -16,6 +16,14 @@ Scanned PDF pages, read directly.
 - Measured on 90 real scanned pages (UNLV): read as PDF or as PNG, 1.6% of characters wrong both ways; drawing
   median 80 ms, at most 1.34 s; server peak 104 MiB.
 
+## 0.3.0 (2026-12-06)
+
+- `/ocr?channel=red` (off unless asked for): the text finder sees the page's red channel alone, so background print
+  in yellow or red is not found as text; the lines it finds are read from the page as sent. Text printed in red is
+  faint to the finder and may be missed. `--bench` takes it as `OCRBLAZE_BENCH_CHANNEL=red`. Every answer without
+  it is unchanged.
+- Models unchanged: the v0.1.0 model release still applies.
+
 ## 0.2.0 (2026-12-05)
 
 Exact on every CPU the reference runs on, not only on arm64.

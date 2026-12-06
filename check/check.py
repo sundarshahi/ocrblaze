@@ -172,7 +172,12 @@ else:
         same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
         if same / len(want) < 0.9:
             fails.append("upside-down parity")
-    for path in ("/rotate", "/rotate?rotate=135", "/ocr?rotate=45", "/ocr?rotate=90&x=1", "/ocr?angle=90"):
+    # channel=red reads the page's red channel alone. The specimen is printed in black, so it reads the same.
+    s, b = call("POST", "/ocr?channel=red", png, "image/png", token=TOKEN)
+    same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
+    expect("channel=red: black print is still read", (s, same / len(want) >= 0.95), (200, True))
+    for path in ("/rotate", "/rotate?rotate=135", "/ocr?rotate=45", "/ocr?rotate=90&x=1", "/ocr?angle=90",
+                 "/ocr?channel=blue", "/rotate?rotate=90&channel=red"):
         expect(f"bad rotation {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_rotate"}))
     expect("rotate needs the token", call("POST", "/rotate?rotate=90", png, "image/png"), (401, {"error": "unauthorized"}))
     expect("rotate over 4 MB refused", call("POST", "/rotate?rotate=90", b"\x00" * (4 * 1024 * 1024 + 1), "image/png",
@@ -289,6 +294,9 @@ else:
         jpdf = jpdf.getvalue()
         s, b = call("POST", "/ocr?page=1&rotate=90", jpdf, "application/pdf", token=TOKEN)
         expect("pdf page turned", (s, b.get("width"), b.get("height")), (200, 1300, 900))
+        for path in ("/ocr?page=1&channel=red", "/ocr?channel=red&page=1", "/ocr?page=1&rotate=90&channel=red"):
+            s, b = call("POST", path, jpdf, "application/pdf", token=TOKEN)
+            expect(f"pdf page with the red channel {path}", (s, b.get("page"), len(b.get("lines", [])) > 0), (200, 1, True))
         expect("pdf with no page= is not a picture", call("POST", "/ocr", jpdf, "application/pdf", token=TOKEN)[0], 415)
         for path in ("/ocr?page=2", "/ocr?page=0", "/ocr?page=x", "/ocr?page=123456", "/ocr?page=1&page=1"):
             expect(f"pdf: bad page {path}", call("POST", path, jpdf, "application/pdf", token=TOKEN), (400, {"error": "bad_page"}))
