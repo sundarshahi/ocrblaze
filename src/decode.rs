@@ -16,6 +16,7 @@ pub type Error = (u16, &'static str);
 const BAD_IMAGE: Error = (400, "bad_image");
 const BAD_DIMENSIONS: Error = (400, "bad_dimensions");
 const TYPE_MISMATCH: Error = (415, "type_mismatch");
+const TOO_LARGE: Error = (413, "too_large");
 const INTERNAL: Error = (500, "internal");
 
 extern "C" {
@@ -34,6 +35,7 @@ extern "C" {
     fn shim_webp_open(buf: *const u8, len: usize, w: *mut c_uint, h: *mut c_uint) -> *mut c_void;
     fn shim_webp_chunk(dec: *mut c_void, fourcc: *const c_char, len: *mut usize) -> *const u8;
     fn shim_webp_frame(dec: *mut c_void, out: *mut u8, len: usize) -> c_int;
+    fn shim_webp_still_rgb(dec: *mut c_void, out: *mut u8, w: c_int, h: c_int) -> c_int;
     fn shim_webp_close(dec: *mut c_void);
 }
 
@@ -75,6 +77,41 @@ fn libs() -> bool {
 /// `server.decode(body, content_type)` up to the BGR array. `max_pixels` is OCRBLAZE_MAX_PIXELS (decode() also sets it as
 /// Pillow's MAX_IMAGE_PIXELS, so past 2x it Image.open raises DecompressionBombError).
 pub fn decode(body: &[u8], content_type: &str, max_pixels: u64) -> Result<Img, Error> {
+    let (rgb, w, h, o) = load(body, content_type, max_pixels, 0)?;
+    Ok(transpose_bgr(rgb, w, h, o))
+}
+
+/// decode(), then a long side over `max_side` brought down to it as the server does (`cv2.resize`, INTER_AREA): the
+/// same bytes as `resize_area(&decode(..), ..)` without the turned full-size copy, since the resize reads each turned
+/// row straight from the decoded pixels. A 40 MP photo is held once, 3 bytes a pixel. A picture whose decode would
+/// hold more than `max_decode` bytes (0: no limit; decode_bytes) is refused with 413 too_large before it starts.
+pub fn decode_fit(
+    body: &[u8],
+    content_type: &str,
+    max_pixels: u64,
+    max_side: usize,
+    max_decode: u64,
+) -> Result<Img, Error> {
+    let (rgb, w, h, o) = load(body, content_type, max_pixels, max_decode)?;
+    let (ow, oh) = if matches!(o, Some(5..=8)) { (h, w) } else { (w, h) };
+    if ow.max(oh) <= max_side {
+        return Ok(transpose_bgr(rgb, w, h, o));
+    }
+    let f = max_side as f64 / ow.max(oh) as f64;
+    let (dw, dh) = ((ow as f64 * f) as usize, (oh as f64 * f) as usize);
+    if dw == 0 || dh == 0 {
+        return Ok(crate::cvimg::resize_area(&transpose_bgr(rgb, w, h, o), dw, dh));
+    }
+    Ok(crate::cvimg::resize_area_rows(ow, oh, 3, dw, dh, |y, row| turned_row(&rgb, w, h, o, y, row)))
+}
+
+/// Everything decode() does before turning: the checks, then the pixels as RGB, their size and the EXIF orientation.
+fn load(
+    body: &[u8],
+    content_type: &str,
+    max_pixels: u64,
+    max_decode: u64,
+) -> Result<(Vec<u8>, usize, usize, Option<u8>), Error> {
     if !libs() {
         return Err(INTERNAL);
     }
@@ -102,6 +139,9 @@ pub fn decode(body: &[u8], content_type: &str, max_pixels: u64) -> Result<Img, E
     if w < 16 || h < 16 || w * h > max_pixels {
         return Err(BAD_DIMENSIONS);
     }
+    if max_decode > 0 && decode_bytes(&src, body, w * h) > max_decode {
+        return Err(TOO_LARGE);
+    }
     // ImageOps.exif_transpose (load, getexif, transpose), then convert("RGB") (folded into each load)
     let (rgb, orientation) = match src {
         Src::Jpeg(j) => j.load(body)?,
@@ -109,7 +149,37 @@ pub fn decode(body: &[u8], content_type: &str, max_pixels: u64) -> Result<Img, E
         Src::Webp(d) => d.load()?,
         Src::Other => unreachable!(),
     };
-    Ok(transpose_bgr(&rgb, w as usize, h as usize, orientation))
+    Ok((rgb, w as usize, h as usize, orientation))
+}
+
+/// What decoding holds at its peak, by the pixel: the RGB pixels (a CMYK JPEG's 4 bytes first), and for WebP libwebp's
+/// own full-size buffers: lossless 4 (ARGB), alpha 5 (its plane, then a lossless decode of it), an animation its two
+/// RGBA canvases and our RGBA copy. Measured at 40 MP (cgroup peak less the idle server): JPEG 3.0, lossless WebP 6.9,
+/// alpha WebP 7.7 bytes a pixel.
+fn decode_bytes(src: &Src, body: &[u8], pixels: u64) -> u64 {
+    let per = match src {
+        Src::Jpeg(j) if j.layers == 4 => 4,
+        Src::Webp(_) => {
+            let has = |c: &[u8]| riff_chunks(body).any(|k| k == c);
+            if has(b"ANIM") {
+                16
+            } else {
+                3 + if has(b"VP8L") { 4 } else { 0 } + if has(b"ALPH") { 5 } else { 0 }
+            }
+        }
+        _ => 3,
+    };
+    pixels.saturating_mul(per)
+}
+
+/// A RIFF file's top-level chunk names.
+fn riff_chunks(b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 12;
+    std::iter::from_fn(move || {
+        let head = b.get(at..at + 8)?;
+        at += 8 + ((u32le(&head[4..]) as usize + 1) & !1);
+        Some(&head[..4])
+    })
 }
 
 enum Src<'a> {
@@ -143,27 +213,61 @@ fn open<'a>(b: &'a [u8], bomb: &dyn Fn(u64, u64) -> bool) -> Result<Src<'a>, Err
     Err(BAD_IMAGE)
 }
 
-/// ImageOps.exif_transpose's 8 transposes, written straight into BGR.
-fn transpose_bgr(rgb: &[u8], w: usize, h: usize, o: Option<u8>) -> Img {
+/// ImageOps.exif_transpose's 8 transposes, written straight into BGR; no orientation flips the pixels in place.
+fn transpose_bgr(mut rgb: Vec<u8>, w: usize, h: usize, o: Option<u8>) -> Img {
+    if !matches!(o, Some(2..=8)) {
+        rgb.chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
+        return Img { w, h, c: 3, d: rgb };
+    }
     let (ow, oh) = if matches!(o, Some(5..=8)) { (h, w) } else { (w, h) };
     let mut d = vec![0u8; ow * oh * 3];
-    for y in 0..oh {
-        for x in 0..ow {
-            let (sx, sy) = match o {
-                Some(2) => (w - 1 - x, y),         // FLIP_LEFT_RIGHT
-                Some(3) => (w - 1 - x, h - 1 - y), // ROTATE_180
-                Some(4) => (x, h - 1 - y),         // FLIP_TOP_BOTTOM
-                Some(5) => (y, x),                 // TRANSPOSE
-                Some(6) => (y, h - 1 - x),         // ROTATE_270
-                Some(7) => (w - 1 - y, h - 1 - x), // TRANSVERSE
-                Some(8) => (w - 1 - y, x),         // ROTATE_90
-                _ => (x, y),
-            };
-            let (s, t) = ((sy * w + sx) * 3, (y * ow + x) * 3);
-            d[t..t + 3].copy_from_slice(&[rgb[s + 2], rgb[s + 1], rgb[s]]);
-        }
+    for (y, row) in d.chunks_exact_mut(ow * 3).enumerate() {
+        turned_row(&rgb, w, h, o, y, row);
     }
     Img { w: ow, h: oh, c: 3, d }
+}
+
+/// Row `y` of the turned image, BGR.
+fn turned_row(rgb: &[u8], w: usize, h: usize, o: Option<u8>, y: usize, row: &mut [u8]) {
+    for (x, t) in row.chunks_exact_mut(3).enumerate() {
+        let (sx, sy) = match o {
+            Some(2) => (w - 1 - x, y),         // FLIP_LEFT_RIGHT
+            Some(3) => (w - 1 - x, h - 1 - y), // ROTATE_180
+            Some(4) => (x, h - 1 - y),         // FLIP_TOP_BOTTOM
+            Some(5) => (y, x),                 // TRANSPOSE
+            Some(6) => (y, h - 1 - x),         // ROTATE_270
+            Some(7) => (w - 1 - y, h - 1 - x), // TRANSVERSE
+            Some(8) => (w - 1 - y, x),         // ROTATE_90
+            _ => (x, y),
+        };
+        let s = (sy * w + sx) * 3;
+        t.copy_from_slice(&[rgb[s + 2], rgb[s + 1], rgb[s]]);
+    }
+}
+
+/// `n` pixels of `from` bytes (1 or 2) widened in place to 3 bytes each, last pixel first, so no source byte is
+/// written before it is read.
+fn widen(mut v: Vec<u8>, from: usize, f: impl Fn(&[u8]) -> [u8; 3]) -> Vec<u8> {
+    let n = v.len() / from;
+    v.resize(n * 3, 0);
+    let mut s = [0u8; 2];
+    for i in (0..n).rev() {
+        s[..from].copy_from_slice(&v[i * from..(i + 1) * from]);
+        v[3 * i..3 * i + 3].copy_from_slice(&f(&s[..from]));
+    }
+    v
+}
+
+/// 4-byte pixels narrowed in place to 3 bytes each, first pixel first.
+fn narrow4(mut v: Vec<u8>, f: impl Fn([u8; 4]) -> [u8; 3]) -> Vec<u8> {
+    let n = v.len() / 4;
+    for i in 0..n {
+        let p = [v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]];
+        v[3 * i..3 * i + 3].copy_from_slice(&f(p));
+    }
+    v.truncate(n * 3);
+    v.shrink_to_fit();
+    v
 }
 
 fn u16be(b: &[u8]) -> u16 {
@@ -422,23 +526,25 @@ impl Jpeg {
             return Err(BAD_IMAGE); // "cannot load this image"
         }
         let (w, h) = (self.w as usize, self.h as usize);
-        // rawmode L -> JCS_GRAYSCALE; RGB -> RGBX (JCS_EXT_RGBX); CMYK -> "CMYK;I" (inverted) over JCS_CMYK
+        // rawmode L -> JCS_GRAYSCALE; RGB -> RGBX (JCS_EXT_RGBX), whose first three bytes JCS_EXT_RGB writes with no
+        // pad to drop; CMYK -> "CMYK;I" (inverted) over JCS_CMYK
         let (space, px) = match self.layers {
             1 => (1, 1),
-            3 => (7, 4),
+            3 => (6, 3),
             _ => (4, 4),
         };
-        let mut raw = vec![0u8; w * h * px];
+        let mut raw = Vec::with_capacity(w * h * px.max(3)); // grey widens to RGB in place
+        raw.resize(w * h * px, 0);
         if unsafe {
             shim_jpeg_decode(b.as_ptr(), b.len(), space, w as c_int, h as c_int, px as c_int, raw.as_mut_ptr())
         } != 0
         {
             return Err(BAD_IMAGE);
         }
-        let rgb: Vec<u8> = match self.layers {
-            1 => raw.iter().flat_map(|&v| [v, v, v]).collect(),
-            3 => raw.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
-            _ => raw.chunks_exact(4).flat_map(|p| cmyk2rgb([!p[0], !p[1], !p[2], !p[3]])).collect(),
+        let rgb = match self.layers {
+            1 => widen(raw, 1, |p| [p[0]; 3]),
+            3 => raw,
+            _ => narrow4(raw, |p| cmyk2rgb([!p[0], !p[1], !p[2], !p[3]])),
         };
         // _open already read the EXIF for its DPI unless JFIF had one; a failure there is cached as "no EXIF"
         let pre_read = !self.dpi && self.exif.is_some();
@@ -512,13 +618,20 @@ impl Webp {
     }
 
     fn load(self) -> Result<(Vec<u8>, Option<u8>), Error> {
-        let mut rgba = vec![0u8; self.w as usize * self.h as usize * 4];
+        let o = orientation(self.exif.as_deref(), self.xmp.as_deref()).map_err(|_| BAD_IMAGE)?;
+        // rawmode RGBX or RGBA; convert("RGB") drops the 4th byte either way, so a still image decodes to RGB
+        let n = self.w as usize * self.h as usize;
+        let mut rgb = vec![0u8; n * 3];
+        match unsafe { shim_webp_still_rgb(self.dec, rgb.as_mut_ptr(), self.w as c_int, self.h as c_int) } {
+            0 => return Ok((rgb, o)),
+            1 => return Err(BAD_IMAGE),
+            _ => drop(rgb),
+        }
+        let mut rgba = vec![0u8; n * 4];
         if unsafe { shim_webp_frame(self.dec, rgba.as_mut_ptr(), rgba.len()) } != 0 {
             return Err(BAD_IMAGE);
         }
-        let o = orientation(self.exif.as_deref(), self.xmp.as_deref()).map_err(|_| BAD_IMAGE)?;
-        // rawmode RGBX or RGBA; convert("RGB") drops the 4th byte either way
-        Ok((rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(), o))
+        Ok((narrow4(rgba, |p| [p[0], p[1], p[2]]), o))
     }
 }
 
@@ -771,8 +884,9 @@ impl<'a> Png<'a> {
             Kind::Rgb(_) | Kind::La | Kind::La16 | Kind::Rgba(_) => 3,
             _ => 1,
         };
-        let mut img = vec![0u8; w * h * ppx]; // Pillow's new image memory is zeroed
-                                              // the rows the decoder takes, in stream order: (length, pass, y)
+        let mut img = Vec::with_capacity(w * h * 3); // png_rgb widens 1 and 2 byte pixels in place
+        img.resize(w * h * ppx, 0); // Pillow's new image memory is zeroed
+                                    // the rows the decoder takes, in stream order: (length, pass, y)
         const OFFSET: [usize; 7] = [7, 3, 3, 1, 1, 0, 0];
         const COL0: [usize; 7] = [0, 4, 0, 2, 0, 1, 0];
         const ROW0: [usize; 7] = [0, 0, 4, 0, 2, 0, 1];
@@ -788,7 +902,15 @@ impl<'a> Png<'a> {
         } else {
             (0..ys).map(|y| ((xs * bits + 7) / 8, 0, y)).collect()
         };
-        let mut buf = vec![0u8; rows.iter().map(|r| r.0 + 1).sum()];
+        // The inflated stream, as Pillow's decoder sees it: `total` bytes from offset 0, of which `buf` holds
+        // [base, base + pos). A non-wrapping buffer sized to the whole stream, slid down when full: deflate looks back
+        // at most 32 KiB and a row is copied out once complete, so what stays is the last 32 KiB or the row in
+        // progress, whichever starts earlier. Each call may write only up to `total`, as into the whole-stream buffer.
+        const WINDOW: usize = 32768;
+        let total: usize = rows.iter().map(|r| r.0 + 1).sum();
+        let longest = rows.iter().map(|r| r.0 + 1).max().unwrap_or(0);
+        let mut buf = vec![0u8; total.min(WINDOW + longest + (1 << 20))];
+        let mut base = 0;
         let (mut z, mut pos, mut done, mut row_off) = (DecompressorOxide::new(), 0, 0, 0);
         let flags = zf::TINFL_FLAG_PARSE_ZLIB_HEADER
             | zf::TINFL_FLAG_COMPUTE_ADLER32
@@ -817,21 +939,28 @@ impl<'a> Png<'a> {
             if s.is_empty() {
                 return Err(BAD_IMAGE);
             }
-            let feed_start = pos;
+            let feed_start = base + pos;
             loop {
-                let (st, nin, nout) = decompress(&mut z, s, &mut buf, pos, flags);
+                if pos == buf.len() && base + pos < total {
+                    let keep = row_off.min(base + pos - WINDOW) - base;
+                    buf.copy_within(keep..pos, 0);
+                    (base, pos) = (base + keep, pos - keep);
+                }
+                let end = buf.len().min(total - base);
+                let (st, nin, nout) = decompress(&mut z, s, &mut buf[..end], pos, flags);
                 s = &s[nin..];
                 pos += nout;
                 if (st as i32) < 0 {
                     return Err(BAD_IMAGE);
                 }
                 // unfilter and unpack every complete row
-                while done < rows.len() && row_off + rows[done].0 < pos {
+                while done < rows.len() && row_off + rows[done].0 < base + pos {
                     let (rl, pass, y) = rows[done];
+                    let at = row_off - base;
                     // unfiltered apart: buf is also the inflater's window
-                    let mut cur = buf[row_off + 1..row_off + 1 + rl].to_vec();
+                    let mut cur = buf[at + 1..at + 1 + rl].to_vec();
                     let prev: &[u8] = if done > 0 && rows[done - 1].1 == pass { &prev_row } else { &[] };
-                    unfilter(buf[row_off], &mut cur, prev, (bits + 7) / 8).map_err(|_| BAD_IMAGE)?;
+                    unfilter(buf[at], &mut cur, prev, (bits + 7) / 8).map_err(|_| BAD_IMAGE)?;
                     if self.interlace {
                         for i in 0..(xs + OFFSET[pass]) / DCOL[pass] {
                             put(&mut img, (COL0[pass] + i * DCOL[pass] + y * w) * ppx, kind, &cur, i);
@@ -850,7 +979,7 @@ impl<'a> Png<'a> {
                 }
                 match st {
                     // Z_STREAM_END in the call that completed a row: Pillow stops there, the rows below stay zero
-                    TINFLStatus::Done if pos == row_off && pos > feed_start => break 'feed,
+                    TINFLStatus::Done if base + pos == row_off && base + pos > feed_start => break 'feed,
                     TINFLStatus::Done => return Err(BAD_IMAGE),
                     _ if s.is_empty() || nin + nout == 0 => break,
                     _ => {}
@@ -871,7 +1000,7 @@ impl<'a> Png<'a> {
                 Flow::Data(n) => fp += n,
             }
         }
-        let rgb = png_rgb(&img, kind, self.palette)?;
+        let rgb = png_rgb(img, kind, self.palette)?;
         // PngImageFile.getexif: info["exif"], else the hex "Raw profile type exif"; XMP: the text key, else iTXt bytes
         let hex;
         let exif = match (&self.info.exif, &self.info.raw_profile) {
@@ -953,10 +1082,10 @@ fn put(img: &mut [u8], o: usize, kind: Kind, row: &[u8], i: usize) {
 }
 
 /// convert("RGB") from that storage (Convert.c bit2rgb, l2rgb, I16_RGB, p2rgb, la2rgb, rgba -> rgb).
-fn png_rgb(img: &[u8], kind: Kind, palette: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+fn png_rgb(img: Vec<u8>, kind: Kind, palette: Option<&[u8]>) -> Result<Vec<u8>, Error> {
     Ok(match kind {
-        Kind::One | Kind::L(_) => img.iter().flat_map(|&v| [v, v, v]).collect(),
-        Kind::I16 => img.chunks_exact(2).flat_map(|p| [if p[1] == 0 { p[0] } else { 255 }; 3]).collect(),
+        Kind::One | Kind::L(_) => widen(img, 1, |p| [p[0]; 3]),
+        Kind::I16 => widen(img, 2, |p| [if p[1] == 0 { p[0] } else { 255 }; 3]),
         Kind::P(_) => {
             // putpalette: more than 256 entries is a ValueError at load; entries past the PLTE stay black
             let pal = palette.unwrap_or(&[]);
@@ -965,9 +1094,9 @@ fn png_rgb(img: &[u8], kind: Kind, palette: Option<&[u8]>) -> Result<Vec<u8>, Er
             }
             let mut lut = [[0u8; 3]; 256];
             lut.iter_mut().zip(pal.chunks_exact(3)).for_each(|(e, c)| e.copy_from_slice(c));
-            img.iter().flat_map(|&i| lut[i as usize]).collect()
+            widen(img, 1, |p| lut[p[0] as usize])
         }
-        _ => img.to_vec(),
+        _ => img,
     })
 }
 
@@ -1053,4 +1182,119 @@ fn crc32(parts: &[&[u8]]) -> u32 {
         std::array::from_fn(|n| (0..8).fold(n as u32, |c, _| if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }))
     });
     !parts.iter().flat_map(|p| p.iter()).fold(!0u32, |c, &b| t[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cvimg::{resize_area, resize_area_rows};
+
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// transpose_bgr as it was: a fresh buffer for every orientation.
+    fn transpose_old(rgb: &[u8], w: usize, h: usize, o: Option<u8>) -> Img {
+        let (ow, oh) = if matches!(o, Some(5..=8)) { (h, w) } else { (w, h) };
+        let mut d = vec![0u8; ow * oh * 3];
+        for y in 0..oh {
+            for x in 0..ow {
+                let (sx, sy) = match o {
+                    Some(2) => (w - 1 - x, y),
+                    Some(3) => (w - 1 - x, h - 1 - y),
+                    Some(4) => (x, h - 1 - y),
+                    Some(5) => (y, x),
+                    Some(6) => (y, h - 1 - x),
+                    Some(7) => (w - 1 - y, h - 1 - x),
+                    Some(8) => (w - 1 - y, x),
+                    _ => (x, y),
+                };
+                let (s, t) = ((sy * w + sx) * 3, (y * ow + x) * 3);
+                d[t..t + 3].copy_from_slice(&[rgb[s + 2], rgb[s + 1], rgb[s]]);
+            }
+        }
+        Img { w: ow, h: oh, c: 3, d }
+    }
+
+    const ORIENTATIONS: [Option<u8>; 10] =
+        [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8)];
+
+    #[test]
+    fn transpose_in_place_matches_the_copy() {
+        for (i, &o) in ORIENTATIONS.iter().enumerate() {
+            let (w, h) = (37, 23);
+            let rgb = noise(w * h * 3, i as u64 + 7);
+            assert_eq!(transpose_bgr(rgb.clone(), w, h, o), transpose_old(&rgb, w, h, o), "{o:?}");
+        }
+    }
+
+    /// decode_fit's resize from turned rows against the old turn-then-resize, for every orientation, on both
+    /// resize_area paths (integer scale: area_fast; any other: area_general) and the long side either way.
+    #[test]
+    fn fit_from_rows_matches_turn_then_resize() {
+        let sizes = [(40, 20, 20), (60, 90, 30), (61, 37, 20), (37, 61, 20), (101, 99, 64), (33, 17, 16), (64, 16, 32)];
+        for (n, &(w, h, max_side)) in sizes.iter().enumerate() {
+            for (i, &o) in ORIENTATIONS.iter().enumerate() {
+                let rgb = noise(w * h * 3, (n * 16 + i) as u64 + 1);
+                let old = transpose_old(&rgb, w, h, o);
+                let f = max_side as f64 / old.w.max(old.h) as f64;
+                let (dw, dh) = ((old.w as f64 * f) as usize, (old.h as f64 * f) as usize);
+                let want = resize_area(&old, dw, dh);
+                let got = resize_area_rows(old.w, old.h, 3, dw, dh, |y, row| turned_row(&rgb, w, h, o, y, row));
+                assert_eq!(got, want, "{w}x{h} -> {dw}x{dh}, {o:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resize_area_rows_matches_resize_area() {
+        for (n, &(w, h, cn, dw, dh)) in
+            [(9, 7, 1, 3, 2), (100, 50, 3, 50, 25), (100, 50, 1, 25, 10), (99, 98, 3, 33, 49), (2000, 3, 3, 666, 1)]
+                .iter()
+                .enumerate()
+        {
+            let img = Img { w, h, c: cn, d: noise(w * h * cn, n as u64 + 99) };
+            let got =
+                resize_area_rows(w, h, cn, dw, dh, |y, row| row.copy_from_slice(&img.d[y * w * cn..(y + 1) * w * cn]));
+            assert_eq!(got, resize_area(&img, dw, dh), "{w}x{h}x{cn} -> {dw}x{dh}");
+        }
+    }
+
+    #[test]
+    fn widen_and_narrow_match_the_copies() {
+        let v = noise(3001 * 4, 5);
+        assert_eq!(
+            widen(v[..3001].to_vec(), 1, |p| [p[0]; 3]),
+            v[..3001].iter().flat_map(|&x| [x, x, x]).collect::<Vec<_>>()
+        );
+        let i16 = |p: &[u8]| [if p[1] == 0 { p[0] } else { 255 }; 3];
+        let mut two = v[..3000].to_vec();
+        two.iter_mut().step_by(4).for_each(|b| *b = 0); // some high bytes zero
+        assert_eq!(widen(two.clone(), 2, i16), two.chunks_exact(2).flat_map(i16).collect::<Vec<_>>());
+        let cmyk = |p: [u8; 4]| cmyk2rgb([!p[0], !p[1], !p[2], !p[3]]);
+        let want: Vec<u8> = v.chunks_exact(4).flat_map(|p| cmyk([p[0], p[1], p[2], p[3]])).collect();
+        assert_eq!(narrow4(v.clone(), cmyk), want);
+        let want: Vec<u8> = v.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(narrow4(v, |p| [p[0], p[1], p[2]]), want);
+    }
+
+    #[test]
+    fn riff_chunks_steps_over_odd_sizes_and_stops_at_a_cut() {
+        let mut b = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        b.extend([0; 10]);
+        b.extend(b"ALPH\x03\0\0\0abc\0"); // odd size: one pad byte
+        b.extend(b"VP8 \x04\0\0\0abcd");
+        b.extend(b"ANIM\xff\xff\0\0ab"); // cut short: named, then the walk ends
+        let names: Vec<&[u8]> = riff_chunks(&b).collect();
+        assert_eq!(names, [&b"VP8X"[..], b"ALPH", b"VP8 ", b"ANIM"]);
+        assert_eq!(riff_chunks(&b[..19]).count(), 0);
+    }
 }

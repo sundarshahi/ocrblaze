@@ -14,7 +14,8 @@
     X(jpeg_CreateCompress) X(jpeg_destroy_compress) X(jpeg_set_defaults) X(jpeg_set_quality) X(jpeg_mem_dest)   \
     X(jpeg_start_compress) X(jpeg_write_scanlines) X(jpeg_finish_compress)
 #define WEBP_FNS(X) X(WebPAnimDecoderNewInternal) X(WebPAnimDecoderGetInfo) X(WebPAnimDecoderGetNext) \
-    X(WebPAnimDecoderGetDemuxer) X(WebPAnimDecoderDelete) X(WebPDemuxGetChunk) X(WebPDemuxReleaseChunkIterator)
+    X(WebPAnimDecoderGetDemuxer) X(WebPAnimDecoderDelete) X(WebPDemuxGetChunk) X(WebPDemuxReleaseChunkIterator) \
+    X(WebPDemuxGetFrame) X(WebPDemuxReleaseIterator) X(WebPInitDecoderConfigInternal) X(WebPDecode)
 #define DECL(f) static __typeof__(&f) p_##f;
 JPEG_FNS(DECL)
 WEBP_FNS(DECL)
@@ -163,6 +164,28 @@ int shim_webp_frame(void *dec, unsigned char *out, size_t out_len) {
     if (!p_WebPAnimDecoderGetNext(dec, &buf, &ts)) return 1;
     memcpy(out, buf, out_len);
     return 0;
+}
+
+/* A still image (one frame covering the w x h canvas) as RGB into out (w * h * 3 bytes), straight from WebPDecode:
+   the call WebPAnimDecoderGetNext makes for a first frame, onto a zeroed canvas with no blending, so the same pixels
+   without its two RGBA canvases. 0 = ok, 1 = broken, 2 = not a still image (use shim_webp_frame). */
+int shim_webp_still_rgb(void *dec, unsigned char *out, int w, int h) {
+    const WebPDemuxer *dmx = p_WebPAnimDecoderGetDemuxer(dec);
+    WebPIterator it;
+    WebPDecoderConfig cfg;
+    int r = 2;
+    if (!p_WebPDemuxGetFrame(dmx, 1, &it)) return 1;
+    if (it.num_frames == 1 && it.x_offset == 0 && it.y_offset == 0 &&
+        it.width == w && it.height == h && p_WebPInitDecoderConfigInternal(&cfg, WEBP_DECODER_ABI_VERSION)) {
+        cfg.output.colorspace = MODE_RGB;
+        cfg.output.is_external_memory = 1;
+        cfg.output.u.RGBA.rgba = out;
+        cfg.output.u.RGBA.stride = w * 3;
+        cfg.output.u.RGBA.size = (size_t)w * h * 3;
+        r = p_WebPDecode(it.fragment.bytes, it.fragment.size, &cfg) == VP8_STATUS_OK ? 0 : 1;
+    }
+    p_WebPDemuxReleaseIterator(&it);
+    return r;
 }
 
 void shim_webp_close(void *dec) { p_WebPAnimDecoderDelete(dec); }

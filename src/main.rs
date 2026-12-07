@@ -25,6 +25,7 @@ struct Server {
     ocr: Mutex<Ocr>,
     max_side: usize,
     max_pixels: u64,
+    max_decode: u64,
     #[cfg(feature = "pdf")]
     pdf: sandbox::Limits,
 }
@@ -61,6 +62,7 @@ impl Server {
             ocr: Mutex::new(ocr),
             max_side: env_int("OCRBLAZE_MAX_SIDE", 2000) as usize,
             max_pixels: env_int("OCRBLAZE_MAX_PIXELS", 4_500_000) as u64,
+            max_decode: (env_int("OCRBLAZE_DECODE_MEMORY_MB", 0).max(0) as u64) << 20,
             #[cfg(feature = "pdf")]
             pdf: sandbox::Limits::from_env(),
         }
@@ -110,13 +112,10 @@ fn cut(p: &Img, [x0, y0, x1, y1]: [u32; 4]) -> Img {
 impl Backend for Server {
     type Page = Img;
 
-    /// Pillow-exact decode (decode.rs), long side capped with INTER_AREA, then turned.
+    /// Pillow-exact decode (decode.rs), long side capped with INTER_AREA as it is read, then turned.
     fn decode(&self, body: &[u8], ctype: &str, quarter: i32) -> Result<Img, OcrError> {
-        let mut img = decode::decode(body, ctype, self.max_pixels).map_err(|(s, c)| OcrError::new(s, c))?;
-        if img.w.max(img.h) > self.max_side {
-            let f = self.max_side as f64 / img.w.max(img.h) as f64;
-            img = cvimg::resize_area(&img, (img.w as f64 * f) as usize, (img.h as f64 * f) as usize);
-        }
+        let img = decode::decode_fit(body, ctype, self.max_pixels, self.max_side, self.max_decode)
+            .map_err(|(s, c)| OcrError::new(s, c))?;
         Ok(rot90(img, quarter))
     }
 

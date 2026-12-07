@@ -80,6 +80,85 @@ pub fn resize_area(src: &Img, dw: usize, dh: usize) -> Img {
     linear_generic(src, dw, dh, ix, iy, true)
 }
 
+/// `resize_area` down (dw <= w, dh <= h) of a w x h, `cn`-channel image given a row at a time: `row(y, out)` fills
+/// row y. Same tables, arithmetic and order as resize_area, so the same bytes, holding a few rows instead of the image.
+pub fn resize_area_rows(
+    w: usize,
+    h: usize,
+    cn: usize,
+    dw: usize,
+    dh: usize,
+    mut row: impl FnMut(usize, &mut [u8]),
+) -> Img {
+    let (ix, iy) = (dw as f64 / w as f64, dh as f64 / h as f64);
+    let (sx, sy) = (1.0 / ix, 1.0 / iy);
+    assert!(sx >= 1.0 && sy >= 1.0 && (dw, dh) != (w, h), "resize_area_rows only shrinks");
+    let mut out = Img::new(dw, dh, cn);
+    if let (Some(kx), Some(ky)) = (int_scale(sx), int_scale(sy)) {
+        // area_fast over a band of ky rows
+        let scale = 1.0f32 / (kx * ky) as f32;
+        let mut band = vec![0u8; ky * w * cn];
+        for dy in 0..dh {
+            let ys = dy * ky..((dy + 1) * ky).min(h);
+            let n = ys.len();
+            for (i, y) in ys.enumerate() {
+                row(y, &mut band[i * w * cn..(i + 1) * w * cn]);
+            }
+            for dx in 0..dw {
+                for k in 0..cn {
+                    let (mut sum, mut cnt) = (0i32, 0i32);
+                    for r in 0..n {
+                        for x in dx * kx..((dx + 1) * kx).min(w) {
+                            sum += band[(r * w + x) * cn + k] as i32;
+                            cnt += 1;
+                        }
+                    }
+                    let full = (dy + 1) * ky <= h && (dx + 1) * kx <= w;
+                    out.d[(dy * dw + dx) * cn + k] = if cnt == 0 {
+                        0
+                    } else if !full {
+                        sat_u8(rne32(sum as f32 / cnt as f32))
+                    } else if kx == 2 && ky == 2 && cn != 2 {
+                        ((sum + 2) >> 2) as u8
+                    } else {
+                        sat_u8(rne32(sum as f32 * scale))
+                    };
+                }
+            }
+        }
+        return out;
+    }
+    // area_general, fetching each source row once
+    let (xt, yt) = (area_tab(w, dw, sx), area_tab(h, dh, sy));
+    let (mut buf, mut sum) = (vec![0f32; dw * cn], vec![0f32; dw * cn]);
+    let (mut src, mut have) = (vec![0u8; w * cn], usize::MAX);
+    let store = |sum: &[f32], o: &mut [u8]| o.iter_mut().zip(sum).for_each(|(o, &s)| *o = sat_u8(rne32(s)));
+    let mut prev = usize::MAX;
+    for &(dy, y, beta) in &yt {
+        if y != have {
+            row(y, &mut src);
+            have = y;
+        }
+        buf.fill(0.0);
+        for &(dx, x, a) in &xt {
+            for k in 0..cn {
+                buf[dx * cn + k] = (src[x * cn + k] as f32).gcc_fma(a, buf[dx * cn + k]);
+            }
+        }
+        if dy != prev {
+            if prev != usize::MAX {
+                store(&sum, &mut out.d[prev * dw * cn..(prev + 1) * dw * cn]);
+            }
+            sum.iter_mut().zip(&buf).for_each(|(s, &b)| *s = beta * b);
+            prev = dy;
+        } else {
+            sum.iter_mut().zip(&buf).for_each(|(s, &b)| *s = beta.gcc_fma(b, *s));
+        }
+    }
+    store(&sum, &mut out.d[prev * dw * cn..(prev + 1) * dw * cn]);
+    out
+}
+
 /// OpenCV's `is_area_fast` test: the scale is an integer to within DBL_EPSILON.
 fn int_scale(s: f64) -> Option<usize> {
     let i = rne64(s);
