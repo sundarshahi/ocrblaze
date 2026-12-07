@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Pictures decode in far less memory, with the same answers, and a server under a memory cap can refuse a picture it has
+no room for instead of being killed.
+
+- A picture whose long side is over `OCRBLAZE_MAX_SIDE` is shrunk as it is read: the INTER_AREA resize takes each
+  turned row straight from the decoded pixels, so a 40 MP photo is held once, 3 bytes a pixel, with no turned or
+  BGR copy. JPEG decodes straight to RGB, PNG inflates through a sliding window instead of the whole filtered stream,
+  and grey/CMYK/RGBA pixels widen or narrow in place.
+- A still WebP decodes straight to RGB with `WebPDecode`, the call `WebPAnimDecoder` makes for a first frame, without
+  that decoder's two RGBA canvases; an animated WebP still goes through it.
+- `OCRBLAZE_DECODE_MEMORY_MB` (default 0, no limit): a picture whose decode would hold more answers 413 `too_large`
+  before it starts.
+- Measured (arm64, cgroup peak, one fresh server per file, 40 MP): JPEG 300 → 155 MiB, PNG 383 → 167 MiB, WebP
+  602 → 154 MiB; lossless WebP 612 → 307 MiB, WebP with alpha 602 → 336 MiB (libwebp's own ARGB buffer). Answers
+  byte-identical on 65 pictures (every PNG kind, JPEG grey/RGB/CMYK, WebP lossy/lossless/alpha/animated, all eight
+  EXIF orientations); decoding 15% faster.
+
 ## 0.4.0 (2026-12-06)
 
 Scanned PDF pages, read directly, and the red channel for the text finder (0.3.0, never published on its own).
