@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-07)
 
 Pictures decode in far less memory, with the same answers, and a server under a memory cap can refuse a picture it has
 no room for instead of being killed.
