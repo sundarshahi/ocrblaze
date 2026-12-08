@@ -54,6 +54,14 @@ static void src_skip(j_decompress_ptr c, long n) {
     }
 }
 
+/* libjpeg reads any number of scans, each a pass over the whole picture for a few bytes of input: 200,000 of them fit
+   in 4 MB and hold the decoder for a minute and a half. A real progressive JPEG has about ten. Pillow sets no limit;
+   past this one the picture is refused as broken. */
+#define MAX_SCANS 100
+static void on_progress(j_common_ptr c) {
+    if (((j_decompress_ptr)c)->input_scan_number > MAX_SCANS) longjmp(((struct err *)c->err)->jb, 1);
+}
+
 /* The whole body is handed over at once, so a suspension means Pillow would hit the end of the file: "image file
    is truncated". out gets h rows of w * px bytes; out_space is JCS_GRAYSCALE (px 1), JCS_EXT_RGBX or JCS_CMYK (px 4).
    0 = decoded, 1 = broken or truncated. */
@@ -61,6 +69,7 @@ int shim_jpeg_decode(const unsigned char *buf, size_t len, int out_space, int w,
     struct jpeg_decompress_struct ci;
     struct err e;
     struct src s;
+    struct jpeg_progress_mgr pm;
     int ok;
     ci.err = p_jpeg_std_error(&e.pub);
     e.pub.error_exit = on_error;
@@ -70,6 +79,9 @@ int shim_jpeg_decode(const unsigned char *buf, size_t len, int out_space, int w,
         return 1;
     }
     p_jpeg_CreateDecompress(&ci, JPEG_LIB_VERSION, sizeof ci);
+    memset(&pm, 0, sizeof pm);
+    pm.progress_monitor = on_progress;
+    ci.progress = &pm;
     memset(&s, 0, sizeof s);
     s.pub.init_source = src_stub;
     s.pub.fill_input_buffer = src_fill;
