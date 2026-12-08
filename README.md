@@ -97,7 +97,7 @@ each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 | `OCRBLAZE_DET_MAX_SIDE` | `0` (off) | cap the detector's input side; changes the answers |
 | `OCRBLAZE_MAX_SIDE` | `2000` | long side a page is scaled down to (INTER_AREA) |
 | `OCRBLAZE_MAX_PIXELS` | `4500000` | larger pages: 400 `bad_dimensions`, refused before decoding |
-| `OCRBLAZE_DECODE_MEMORY_MB` | `0` (no limit) | a picture whose decode would hold more (by the pixel: 3 bytes; CMYK JPEG 4; WebP lossless 7, with alpha 8, animated 16): 413 `too_large`, refused before decoding. Under a container memory cap, set it to the cap less ~60 MB so a big lossless WebP is refused instead of killing the server |
+| `OCRBLAZE_DECODE_MEMORY_MB` | `0` (no limit) | a picture whose decode would hold more (by the pixel: 3 bytes; CMYK JPEG 4; a progressive JPEG 2 more for each colour at full size; WebP lossless 7, with alpha 8, animated 16): 413 `too_large`, refused before decoding. Under a container memory cap, set it to the cap less ~60 MB so a big lossless WebP is refused instead of killing the server |
 | `OCRBLAZE_MAX_BYTES` | `4194304` | larger bodies: 413 |
 | `OCRBLAZE_PDF_MAX_BYTES` | `0` (PDFs refused, 415) | largest PDF `/ocr?page=N` takes; larger: 413 |
 | `OCRBLAZE_PDF_TIMEOUT_S` | `20` | the PDF child is killed after this (400 `pdf_too_slow`) |

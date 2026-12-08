@@ -83,6 +83,20 @@ def png_header_only(w, h):
         chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b"")
 
 
+def jpeg_scans(side, components, scans):
+    """A progressive JPEG, every coefficient zero: one DC scan, then `scans` AC scans of a few bytes each."""
+    def seg(marker, payload):
+        return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
+    blocks = ((side + 7) // 8) ** 2
+    one = bytes([1] + [0] * 15)  # a Huffman table of one 1-bit code
+    ac = seg(0xDA, bytes([1, 1, 0, 1, 63, 0])) + bytes((-(-blocks // 16384) * 15 + 7) // 8)
+    return (b"\xff\xd8" + seg(0xDB, bytes([0] + [1] * 64))
+            + seg(0xC2, struct.pack(">BHHB", 8, side, side, components) + b"".join(bytes([i + 1, 0x11, 0]) for i in range(components)))
+            + seg(0xC4, b"\x00" + one + b"\x00") + seg(0xC4, b"\x10" + one + b"\xe0")
+            + seg(0xDA, bytes([components]) + b"".join(bytes([i + 1, 0]) for i in range(components)) + bytes(3))
+            + bytes((blocks * components + 7) // 8) + ac * scans + b"\xff\xd9")
+
+
 def pdf_file(objects):
     """A PDF from its objects' bodies (object 1 the catalog), with a correct xref."""
     out = bytearray(b"%PDF-1.7\n")
@@ -327,6 +341,10 @@ else:
     expect("empty body", call("POST", "/ocr", b"", "image/png", token=TOKEN)[0], 400)
     expect("pixel bomb", call("POST", "/ocr", png_header_only(30000, 30000), "image/png", token=TOKEN),
            (400, {"error": "bad_dimensions"}))
+    # A JPEG may carry any number of scans, each a pass over the whole picture: refused past 100, read below it.
+    expect("jpeg: ten scans read", call("POST", "/ocr", jpeg_scans(64, 3, 10), "image/jpeg", token=TOKEN)[0], 200)
+    expect("jpeg: 2000 scans refused", call("POST", "/ocr", jpeg_scans(64, 3, 2000), "image/jpeg", token=TOKEN),
+           (400, {"error": "bad_image"}))
     # Refusals before the body is read still reach the client (the body is drained, not reset).
     expect("over 4 MB refused", call("POST", "/ocr", b"\x00" * (4 * 1024 * 1024 + 1), "image/png", token=TOKEN),
            (413, {"error": "too_large"}))

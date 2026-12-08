@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Two pictures a server could be stalled or killed with. Both were found by attacking 0.5.0; neither leaks anything.
+
+- A JPEG with more than 100 scans is refused (400 `bad_image`). libjpeg reads any number, each a pass over the whole
+  picture for a few bytes of input: a 4 MB file with 200,000 of them held the decoder for 90 s, and every other page
+  was answered `busy` meanwhile. A real progressive JPEG has about ten. This is the one picture Pillow reads and
+  ocrblaze refuses.
+- `OCRBLAZE_DECODE_MEMORY_MB` now counts what libjpeg holds for a JPEG in more than one scan (progressive, or a scan
+  for each colour): every coefficient, 2 bytes a sample, beside the pixels. A 234 KB progressive 40 MP JPEG passed
+  the budget at 3 bytes a pixel and took 9; under a 256 MB cap the server was killed. It now answers 413 `too_large`.
+
 ## 0.5.0 (2026-12-07)
 
 Pictures decode in far less memory, with the same answers, and a server under a memory cap can refuse a picture it has

@@ -154,11 +154,14 @@ fn load(
 
 /// What decoding holds at its peak, by the pixel: the RGB pixels (a CMYK JPEG's 4 bytes first), and for WebP libwebp's
 /// own full-size buffers: lossless 4 (ARGB), alpha 5 (its plane, then a lossless decode of it), an animation its two
-/// RGBA canvases and our RGBA copy. Measured at 40 MP (cgroup peak less the idle server): JPEG 3.0, lossless WebP 6.9,
-/// alpha WebP 7.7 bytes a pixel.
+/// RGBA canvases and our RGBA copy. A JPEG in more than one scan adds its coefficients (Jpeg::coefficient_bytes).
+/// Measured at 40 MP (cgroup peak less the idle server): JPEG 3.0, lossless WebP 6.9, alpha WebP 7.7 bytes a pixel.
 fn decode_bytes(src: &Src, body: &[u8], pixels: u64) -> u64 {
     let per = match src {
-        Src::Jpeg(j) if j.layers == 4 => 4,
+        Src::Jpeg(j) => {
+            let per = if j.layers == 4 { 4 } else { 3 };
+            return pixels.saturating_mul(per).saturating_add(j.coefficient_bytes(pixels));
+        }
         Src::Webp(_) => {
             let has = |c: &[u8]| riff_chunks(body).any(|k| k == c);
             if has(b"ANIM") {
@@ -409,12 +412,26 @@ struct Jpeg {
     xmp: Option<Vec<u8>>,
     dpi: bool,
     scan: bool,
+    progressive: bool,
+    multi_scan: bool, // libjpeg's has_multiple_scans: progressive, or a first scan without every component
+    samples: (u64, u64), // the components' samples for each (largest h x v) pixels
 }
 
 impl Jpeg {
     /// JpegImageFile._open: Pillow's own marker walk up to the first SOS. None = the plugin refused the file.
     fn open(b: &[u8]) -> Option<Jpeg> {
-        let mut j = Jpeg { w: 0, h: 0, layers: 0, exif: None, xmp: None, dpi: false, scan: false };
+        let mut j = Jpeg {
+            w: 0,
+            h: 0,
+            layers: 0,
+            exif: None,
+            xmp: None,
+            dpi: false,
+            scan: false,
+            progressive: false,
+            multi_scan: false,
+            samples: (0, 1),
+        };
         let mut icc: Vec<&[u8]> = vec![];
         let mut p = 3;
         let byte = |p: &mut usize| -> Option<u8> {
@@ -508,7 +525,13 @@ impl Jpeg {
                 if (s.len() - 6) % 3 != 0 {
                     return None;
                 }
+                self.progressive = matches!(m, 0xC2 | 0xC6 | 0xCA | 0xCE);
+                let hv: Vec<(u64, u64)> =
+                    s[6..].chunks_exact(3).map(|c| ((c[1] >> 4) as u64, (c[1] & 15) as u64)).collect();
+                let max = |f: fn(&(u64, u64)) -> u64| hv.iter().map(f).max().unwrap_or(1).max(1);
+                self.samples = (hv.iter().map(|(h, v)| h * v).sum(), max(|c| c.0) * max(|c| c.1));
             }
+            0xDA => self.multi_scan = self.progressive || s.first().is_some_and(|&n| n < self.layers),
             0xDB => {
                 let mut q = s;
                 while let Some(&v) = q.first() {
@@ -519,6 +542,15 @@ impl Jpeg {
             _ => {}
         }
         Some(())
+    }
+
+    /// What libjpeg holds beside the pixels while it decodes a picture in more than one scan: every coefficient, 2
+    /// bytes a sample, until the last scan is in. Measured at 40 MP, progressive 4:4:4: 6 bytes a pixel.
+    fn coefficient_bytes(&self, pixels: u64) -> u64 {
+        if !self.multi_scan {
+            return 0;
+        }
+        pixels.saturating_mul(2 * self.samples.0) / self.samples.1
     }
 
     fn load(self, b: &[u8]) -> Result<(Vec<u8>, Option<u8>), Error> {
@@ -1222,6 +1254,30 @@ mod tests {
             }
         }
         Img { w: ow, h: oh, c: 3, d }
+    }
+
+    /// A JPEG up to its first scan header: SOF `sof` with these sampling bytes, then a scan of `in_scan` components.
+    fn jpeg_head(sof: u8, sampling: &[u8], in_scan: u8) -> Vec<u8> {
+        let mut b = vec![0xFF, 0xD8, 0xFF, sof, 0, 8 + 3 * sampling.len() as u8, 8, 0, 64, 0, 64, sampling.len() as u8];
+        sampling.iter().enumerate().for_each(|(i, &hv)| b.extend([i as u8 + 1, hv, 0]));
+        b.extend([0xFF, 0xDA, 0, 6 + 2 * in_scan, in_scan]);
+        (0..in_scan).for_each(|i| b.extend([i + 1, 0]));
+        b.extend([0, 63, 0]);
+        b
+    }
+
+    #[test]
+    fn decode_budget_counts_what_a_multi_scan_jpeg_holds() {
+        let bytes = |sof, sampling: &[u8], in_scan| {
+            let j = Jpeg::open(&jpeg_head(sof, sampling, in_scan)).unwrap();
+            decode_bytes(&Src::Jpeg(j), &[], 1000)
+        };
+        assert_eq!(bytes(0xC0, &[0x22, 0x11, 0x11], 3), 3000); // baseline, one scan: the pixels only
+        assert_eq!(bytes(0xC2, &[0x11, 0x11, 0x11], 3), 9000); // progressive 4:4:4: 2 bytes a sample more
+        assert_eq!(bytes(0xC2, &[0x22, 0x11, 0x11], 3), 6000); // progressive 4:2:0: half the samples
+        assert_eq!(bytes(0xC2, &[0x11], 1), 5000); // progressive grey
+        assert_eq!(bytes(0xC2, &[0x11, 0x11, 0x11, 0x11], 4), 12000); // progressive CMYK
+        assert_eq!(bytes(0xC0, &[0x11, 0x11, 0x11], 1), 9000); // baseline, a scan for each colour
     }
 
     const ORIENTATIONS: [Option<u8>; 10] =
