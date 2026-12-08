@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 (2026-12-09)
 
 Two pictures a server could be stalled or killed with. Both were found by attacking 0.5.0; neither leaks anything.
 
