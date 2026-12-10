@@ -9,7 +9,7 @@ It comes as:
 - **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
 - a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
 
-Status: 0.5.1 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
+Status: 0.5.2 (CHANGELOG.md). Licence: Apache-2.0 (LICENSE, NOTICE).
 
 An independent project: not affiliated with or endorsed by PaddlePaddle or Baidu. It runs their published
 PP-OCRv5 models (Apache-2.0), converted to ONNX.

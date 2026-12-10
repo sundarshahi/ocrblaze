@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 (2026-12-10)
 
 - A page that waits for the engine is no longer decoded while another page is read: it takes the engine first and
   holds only its upload (at most `OCRBLAZE_MAX_BYTES`) until then. Before, it was decoded as soon as it arrived, then
