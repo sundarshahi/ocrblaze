@@ -1083,33 +1083,17 @@ impl<B: Backend> Conn<'_, B> {
     fn wait(&self, s: &Arc<Sem>, until: Instant) -> Result<Permit, Fail> {
         acquire(s, Some(until)).ok_or(Fail::Ocr(E_BUSY))
     }
-    fn decoded(&self, body: &[u8], src: Src, until: Instant, quarter: i32) -> Result<B::Page, Fail> {
+    /// The page and its PDF's page count (0 for a picture), decoded under the decoding lock.
+    fn decoded(&self, body: &[u8], src: Src, until: Instant, quarter: i32) -> Result<(B::Page, usize), Fail> {
         let _lock = self.wait(&self.c.decoding, until)?;
         Ok(match src {
-            Src::Image(ctype) => self.c.b.decode(body, ctype, quarter)?,
-            Src::Pdf(page) => self.c.b.decode_pdf(body, page, quarter)?.0,
+            Src::Image(ctype) => (self.c.b.decode(body, ctype, quarter)?, 0),
+            Src::Pdf(page) => self.c.b.decode_pdf(body, page, quarter)?,
         })
     }
-    /// The engine, and the page to read with it. A page that has to queue waits as its upload (a fraction of its
-    /// pixels: up to four wait at once) and is decoded again, to the same pixels, when its turn comes.
-    fn engine(
-        &self,
-        page: B::Page,
-        body: Vec<u8>,
-        src: Src,
-        until: Instant,
-        quarter: i32,
-    ) -> Result<(Permit, B::Page), Fail> {
-        if let Some(p) = acquire(&self.c.engine, None) {
-            return Ok((p, page));
-        }
-        drop(page);
-        let p = self.wait(&self.c.engine, until)?;
-        // the engine is held: the re-decode gets its own wait, so a spent deadline can't turn a served page into busy
-        Ok((p, self.decoded(&body, src, after(self.c.s.queue_s), quarter)?))
-    }
 
-    /// /ocr and /rotate. Both waits share one deadline: OCRBLAZE_QUEUE_WAIT_S from the end of the upload.
+    /// /ocr and /rotate. A page that waits for the engine holds only its upload (OCRBLAZE_MAX_BYTES), never pixels:
+    /// it is decoded once the engine is its. Each wait ends OCRBLAZE_QUEUE_WAIT_S after it starts.
     fn page(
         &mut self,
         st: &mut St,
@@ -1130,27 +1114,20 @@ impl<B: Backend> Conn<'_, B> {
         };
         st.pending = Some(acquire(&self.c.pending, None).ok_or(E_BUSY)?);
         let body = self.read_body(st, length)?;
-        let until = after(self.c.s.queue_s);
-        let (page, pages) = {
-            let _lock = self.wait(&self.c.decoding, until)?;
-            match src {
-                Src::Image(ctype) => (self.c.b.decode(&body, ctype, quarter)?, 0),
-                Src::Pdf(n) => self.c.b.decode_pdf(&body, n, quarter)?,
-            }
-        };
+        let engine = if route == "/rotate" { None } else { Some(self.wait(&self.c.engine, after(self.c.s.queue_s))?) };
+        let (page, pages) = self.decoded(&body, src, after(self.c.s.queue_s), quarter)?;
+        drop(body);
         if route == "/rotate" {
-            drop(body);
             let jpeg = self.c.b.rotated_jpeg(&page)?; // no engine wait
             return self.send_ok(st, &jpeg, "image/jpeg", rid);
         }
-        let (_engine, page) = self.engine(page, body, src, until, quarter)?;
         let lines = {
             let t = Instant::now();
             let lines = self.c.b.read(&page, red)?;
             st.page_ms = Some(ms(t));
             lines
         };
-        drop(_engine);
+        drop(engine);
         let (w, h) = self.c.b.dims(&page);
         let lines: Vec<String> = lines
             .iter()
@@ -1218,15 +1195,14 @@ impl<B: Backend> Conn<'_, B> {
         let (ctype, length) = self.type_and_length(h, false)?;
         st.pending = Some(acquire(&self.c.pending, None).ok_or(E_BUSY)?);
         let body = self.read_body(st, length)?;
-        let until = after(self.c.s.queue_s);
-        let page = self.decoded(&body, Src::Image(ctype), until, 0)?;
+        let engine = self.wait(&self.c.engine, after(self.c.s.queue_s))?;
+        let (page, _) = self.decoded(&body, Src::Image(ctype), after(self.c.s.queue_s), 0)?;
+        drop(body);
         // LINE_PAD 0.25: measured on real scans (0.15 to 0.35 kept the vowel sign above or below the line)
         let pad = CROP_PAD_MIN.max(((b[3] - b[1]) as f64 * 0.25).round_ties_even() as i64);
         let r = clip(b, pad, self.c.b.dims(&page))?;
-        let (text, score) = {
-            let (_engine, page) = self.engine(page, body, Src::Image(ctype), until, 0)?;
-            self.c.b.line(&page, u32s(r))?
-        };
+        let (text, score) = self.c.b.line(&page, u32s(r))?;
+        drop(engine);
         let body = format!(
             "{{\"text\": {}, \"score\": {}, \"model\": {}}}",
             js(&text, false),
@@ -1454,6 +1430,112 @@ mod tests {
         for bad in ["page=", "page=0", "page=-1", "page=1.5", "page=100000", "page=1&page=2", "page=%31"] {
             assert!(ok(bad).is_none(), "{bad}");
         }
+    }
+
+    /// MAX_PENDING 2: the page that waits for the engine holds its upload, and is decoded only when its turn comes.
+    #[test]
+    fn a_waiting_page_is_not_decoded() {
+        #[derive(Default)]
+        struct Held {
+            decodes: AtomicU64,
+            reads: AtomicU64,
+            open: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Backend for Held {
+            type Page = ();
+            fn decode(&self, _: &[u8], _: &str, _: i32) -> Result<(), OcrError> {
+                self.decodes.fetch_add(1, SeqCst);
+                Ok(())
+            }
+            fn dims(&self, _: &()) -> (usize, usize) {
+                (1, 1)
+            }
+            fn read(&self, _: &(), _: bool) -> Result<Vec<Line>, OcrError> {
+                self.reads.fetch_add(1, SeqCst);
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.cv.wait(open).unwrap();
+                }
+                Ok(vec![])
+            }
+            fn line(&self, _: &(), _: [u32; 4]) -> Result<(String, f64), OcrError> {
+                Ok((String::new(), 0.0))
+            }
+            fn rotated_jpeg(&self, _: &()) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+            fn crop_png(&self, _: &(), _: [u32; 4], _: &[[u32; 4]]) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+        }
+        let token = "t".repeat(TOKEN_MIN);
+        let s = Settings {
+            host: String::new(),
+            port: 0,
+            threads: 1,
+            max_side: 2000,
+            det_max_side: 0,
+            max_bytes: 1024,
+            pdf_max_bytes: 0,
+            max_pixels: 1,
+            header_s: 5.0,
+            body_s: 5.0,
+            io_s: 10.0,
+            queue_s: 15.0,
+            max_pending: 2,
+            crop_max_pending: 1,
+            max_connections: 4,
+            token: Some(token.clone().into_bytes()),
+        };
+        let ctx = Arc::new(Ctx {
+            b: Held::default(),
+            slots: sem(4),
+            pending: sem(s.max_pending),
+            crop_pending: sem(1),
+            decoding: sem(1),
+            engine: sem(1),
+            wd: Watchdog::default(),
+            next: AtomicU64::new(0),
+            s,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let c = c.clone();
+                thread::spawn(move || connection(&c, sock));
+            }
+        });
+        let post = || {
+            let token = token.clone();
+            thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let head = format!(
+                    "POST /ocr HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\nabc"
+                );
+                s.write_all(head.as_bytes()).unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).unwrap();
+                out
+            })
+        };
+        let first = post();
+        let until = after(5.0);
+        while ctx.b.reads.load(SeqCst) == 0 {
+            assert!(left(until).is_some(), "the first page never reached the engine");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let second = post();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(ctx.b.decodes.load(SeqCst), 1, "the waiting page was decoded while the first was read");
+        *ctx.b.open.lock().unwrap() = true;
+        ctx.b.cv.notify_all();
+        for r in [first, second] {
+            assert!(r.join().unwrap().starts_with("HTTP/1.1 200 "));
+        }
+        assert_eq!(ctx.b.decodes.load(SeqCst), 2);
     }
 
     #[test]

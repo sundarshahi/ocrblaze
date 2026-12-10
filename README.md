@@ -97,12 +97,12 @@ each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 | `OCRBLAZE_DET_MAX_SIDE` | `0` (off) | cap the detector's input side; changes the answers |
 | `OCRBLAZE_MAX_SIDE` | `2000` | long side a page is scaled down to (INTER_AREA) |
 | `OCRBLAZE_MAX_PIXELS` | `4500000` | larger pages: 400 `bad_dimensions`, refused before decoding |
-| `OCRBLAZE_DECODE_MEMORY_MB` | `0` (no limit) | a picture whose decode would hold more (by the pixel: 3 bytes; CMYK JPEG 4; a progressive JPEG 2 more for each colour at full size; WebP lossless 7, with alpha 8, animated 16): 413 `too_large`, refused before decoding. Under a container memory cap, set it to the cap less ~60 MB so a big lossless WebP is refused instead of killing the server |
+| `OCRBLAZE_DECODE_MEMORY_MB` | `0` (no limit) | a picture whose decode would hold more (by the pixel: 3 bytes; CMYK JPEG 4; a progressive JPEG 2 more for each colour at full size; WebP lossless 7, with alpha 8, animated 16): 413 `too_large`, refused before decoding. Under a container memory cap, set it to the cap less ~60 MB, less `OCRBLAZE_MAX_BYTES` for each page that may wait (`OCRBLAZE_MAX_PENDING` − 1), so a big lossless WebP is refused instead of killing the server |
 | `OCRBLAZE_MAX_BYTES` | `4194304` | larger bodies: 413 |
 | `OCRBLAZE_PDF_MAX_BYTES` | `0` (PDFs refused, 415) | largest PDF `/ocr?page=N` takes; larger: 413 |
 | `OCRBLAZE_PDF_TIMEOUT_S` | `20` | the PDF child is killed after this (400 `pdf_too_slow`) |
 | `OCRBLAZE_PDF_MEMORY_MB` | `512` | the PDF child's address-space limit |
-| `OCRBLAZE_MAX_PENDING` / `OCRBLAZE_CROP_MAX_PENDING` | `4` / `4` | requests queued for the engine / for crops; more: 503 `busy` |
+| `OCRBLAZE_MAX_PENDING` / `OCRBLAZE_CROP_MAX_PENDING` | `4` / `4` | requests queued for the engine (the one being read included) / for crops; more: 503 `busy`. A page waiting for the engine holds only its upload, at most `OCRBLAZE_MAX_BYTES`; it is decoded when its turn comes. Under a tight memory cap, `2` (one read, one waiting) lets a picture that arrives during a long run of pages wait instead of being refused: two 39 MP JPEGs of 19 MB sent at once peaked at 197 MiB, one alone at 179 MiB (arm64, 256 MiB cap, `OCRBLAZE_THREADS=2`) |
 | `OCRBLAZE_MAX_CONNECTIONS` | `16` | open connections; more: 503 `busy` |
 | `OCRBLAZE_QUEUE_WAIT_S` | `15` | longest wait in the queue before 503 `busy` |
 | `OCRBLAZE_HEADER_TIMEOUT_S` / `OCRBLAZE_BODY_TIMEOUT_S` / `OCRBLAZE_IO_TIMEOUT_S` | `5` / `5` / `10` | slow clients are closed |

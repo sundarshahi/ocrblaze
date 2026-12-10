@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- A page that waits for the engine is no longer decoded while another page is read: it takes the engine first and
+  holds only its upload (at most `OCRBLAZE_MAX_BYTES`) until then. Before, it was decoded as soon as it arrived, then
+  dropped and decoded again when its turn came, so its pixels sat beside the running page. Two 39 MP JPEGs of 19 MB
+  sent at once with `OCRBLAZE_MAX_PENDING=2` under a 256 MiB cap peaked at 231 MiB; now 174–197 MiB, against
+  172–179 MiB for one alone. The second answer also comes sooner (2.9–3.1 s before, 2.3–2.7 s now), and so does the
+  first, which no longer shares the CPU with that wasted decode. `/line` waits the same way.
+- The wait for the engine and the wait to decode each end `OCRBLAZE_QUEUE_WAIT_S` after they start (503 `busy`). A
+  picture that cannot be read (400, 413, 415) now waits its turn before being refused.
+- Sizing: count `OCRBLAZE_MAX_BYTES` for each page that may wait against the memory cap (README,
+  `OCRBLAZE_DECODE_MEMORY_MB`).
+
 ## 0.5.1 (2026-12-09)
 
 Two pictures a server could be stalled or killed with. Both were found by attacking 0.5.0; neither leaks anything.
