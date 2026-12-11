@@ -12,6 +12,14 @@
 - `OCRBLAZE_PDF_TIMEOUT_S` defaults to 5 (was 20): a scanned page draws in ~40 ms.
 - `OCRBLAZE_PDF_MAX_PAGES` (500): a PDF of more pages is refused (400 `too_many_pages`) before any page is drawn. A
   3.6 MB PDF can claim 30,000 pages, which a caller reading every page would queue for days.
+- A picture whose short side rounds to no pixels once the long side is capped to `OCRBLAZE_MAX_SIDE` is refused
+  with 400 `bad_dimensions`. A 16 × 281,250 PNG and a WebP of 131,104 × 32 panicked the decoder (500 `internal`),
+  and `/rotate` answered 200 with an empty body.
+- A PNG with a second `IHDR` is refused with 400 `bad_image`. One with an APNG frame box checked against its first
+  header, then a smaller second header, panicked the decoder (500 `internal`).
+- `/rotate` answers 400 `bad_image` when the JPEG encoder refuses the page, not 200 with an empty body.
+- CI pins its GitHub Actions by commit and runs `cargo deny check advisories bans sources` (deny.toml). serde,
+  serde_core and serde_json (test-only) move past three advisories and a yanked release.
 
 ## 0.5.2 (2026-12-10)
 

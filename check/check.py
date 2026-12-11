@@ -75,12 +75,22 @@ def expect(name, got, want):
         fails.append(name)
 
 
-def png_header_only(w, h):
-    """A tiny PNG that claims a huge size: must be refused before decoding."""
-    def chunk(t, d):
-        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
-        chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b"")
+def png_chunk(t, d):
+    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+
+def png_header_only(w, h, idat=zlib.compress(b"\x00" * 16)):
+    """A tiny PNG that claims a huge size: must be refused before decoding (or, with `idat`, a real RGB one)."""
+    return b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b"")
+
+
+def png_second_header():
+    """IHDR 64x64, an APNG frame box of 64x64, then IHDR 16x16 and 16x16 pixels."""
+    ihdr = lambda s: struct.pack(">IIBBBBB", s, s, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr(64)) + png_chunk(b"acTL", struct.pack(">II", 1, 0)) + \
+        png_chunk(b"fcTL", struct.pack(">IIIII", 0, 64, 64, 0, 0) + bytes(6)) + png_chunk(b"IHDR", ihdr(16)) + \
+        png_chunk(b"IDAT", zlib.compress(b"\x00" * 16 * 49)) + png_chunk(b"IEND", b"")
 
 
 def jpeg_scans(side, components, scans):
@@ -341,6 +351,13 @@ else:
     expect("empty body", call("POST", "/ocr", b"", "image/png", token=TOKEN)[0], 400)
     expect("pixel bomb", call("POST", "/ocr", png_header_only(30000, 30000), "image/png", token=TOKEN),
            (400, {"error": "bad_dimensions"}))
+    # A page whose short side rounds to no pixels once the long side is capped: refused, not a 500 or an empty JPEG.
+    thin = png_header_only(1, 9000, zlib.compress(b"\x00\x00\x00\x00" * 9000))
+    for path in ("/ocr", "/rotate?rotate=90"):
+        expect(f"thin page {path}", call("POST", path, thin, "image/png", token=TOKEN), (400, {"error": "bad_dimensions"}))
+    # A frame box checked against one header, then a smaller second header: refused, not a 500.
+    expect("second png header", call("POST", "/ocr", png_second_header(), "image/png", token=TOKEN),
+           (400, {"error": "bad_image"}))
     # A JPEG may carry any number of scans, each a pass over the whole picture: refused past 100, read below it.
     expect("jpeg: ten scans read", call("POST", "/ocr", jpeg_scans(64, 3, 10), "image/jpeg", token=TOKEN)[0], 200)
     expect("jpeg: 2000 scans refused", call("POST", "/ocr", jpeg_scans(64, 3, 2000), "image/jpeg", token=TOKEN),

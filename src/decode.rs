@@ -99,8 +99,9 @@ pub fn decode_fit(
     }
     let f = max_side as f64 / ow.max(oh) as f64;
     let (dw, dh) = ((ow as f64 * f) as usize, (oh as f64 * f) as usize);
+    // A side that rounds to no pixels leaves nothing to read (cv2.resize to 0 raises).
     if dw == 0 || dh == 0 {
-        return Ok(crate::cvimg::resize_area(&transpose_bgr(rgb, w, h, o), dw, dh));
+        return Err(BAD_DIMENSIONS);
     }
     Ok(crate::cvimg::resize_area_rows(ow, oh, 3, dw, dh, |y, row| turned_row(&rgb, w, h, o, y, row)))
 }
@@ -806,6 +807,9 @@ impl<'a> Png<'a> {
         match cid {
             b"IHDR" => {
                 short(13)?;
+                if self.w != 0 {
+                    return Err(()); // a second header would resize the canvas under an fcTL box checked against the first
+                }
                 (self.w, self.h) = (u32be(s), u32be(&s[4..]));
                 if let Some(k) = png_kind(s[8], s[9]) {
                     self.kind = Some(k);
@@ -1278,6 +1282,30 @@ mod tests {
         assert_eq!(bytes(0xC2, &[0x11], 1), 5000); // progressive grey
         assert_eq!(bytes(0xC2, &[0x11, 0x11, 0x11, 0x11], 4), 12000); // progressive CMYK
         assert_eq!(bytes(0xC0, &[0x11, 0x11, 0x11], 1), 9000); // baseline, a scan for each colour
+    }
+
+    #[test]
+    fn a_second_png_header_is_refused() {
+        // A frame box checked against a 64x64 header, then a 16x16 header: the box used to index past the pixels.
+        let chunk =
+            |t: &[u8; 4], d: &[u8]| [&(d.len() as u32).to_be_bytes()[..], t, d, &crc32(&[t, d]).to_be_bytes()].concat();
+        let ihdr = |s: u32| [&s.to_be_bytes()[..], &s.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
+        let fctl = [&[0u8; 4][..], &64u32.to_be_bytes(), &64u32.to_be_bytes(), &[0; 14]].concat();
+        let idat = miniz_oxide::deflate::compress_to_vec_zlib(&[0u8; 16 * 49], 6);
+        let png = |second: bool| {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.extend(chunk(b"IHDR", &ihdr(64)));
+            b.extend(chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]));
+            b.extend(chunk(b"fcTL", &fctl));
+            if second {
+                b.extend(chunk(b"IHDR", &ihdr(16)));
+            }
+            b.extend(chunk(b"IDAT", &idat));
+            b.extend(chunk(b"IEND", &[]));
+            b
+        };
+        assert!(Png::open(&png(false)).is_some());
+        assert!(Png::open(&png(true)).is_none());
     }
 
     const ORIENTATIONS: [Option<u8>; 10] =

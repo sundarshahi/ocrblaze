@@ -138,7 +138,11 @@ impl Backend for Server {
     }
 
     fn rotated_jpeg(&self, p: &Img) -> Result<Vec<u8>, OcrError> {
-        Ok(decode::encode_jpeg_q92(p))
+        let jpeg = decode::encode_jpeg_q92(p);
+        if jpeg.is_empty() {
+            return Err(OcrError::new(400, "bad_image"));
+        }
+        Ok(jpeg)
     }
 
     /// Redact boxes black, at most CROP_MAX_WIDTH wide (INTER_AREA), PNG.
