@@ -18,19 +18,23 @@ const EXIT_INVALID: i32 = 10;
 const EXIT_ENCRYPTED: i32 = 11;
 const EXIT_NO_PAGE: i32 = 12;
 const EXIT_EMPTY: i32 = 13;
+const EXIT_TOO_MANY_PAGES: i32 = 14;
 const EXIT_SANDBOX: i32 = 3;
 const EXIT_ARGS: i32 = 2;
 
 pub struct Limits {
     timeout: Duration,
     memory_mb: u64,
+    max_pages: usize,
 }
 
 impl Limits {
     pub fn from_env() -> Limits {
         Limits {
-            timeout: Duration::from_secs(env_int("OCRBLAZE_PDF_TIMEOUT_S", 20).clamp(1, 600) as u64),
+            // a scanned page draws in ~40 ms; 5 s is far past any real page
+            timeout: Duration::from_secs(env_int("OCRBLAZE_PDF_TIMEOUT_S", 5).clamp(1, 600) as u64),
             memory_mb: env_int("OCRBLAZE_PDF_MEMORY_MB", 512).clamp(64, 4096) as u64,
+            max_pages: env_int("OCRBLAZE_PDF_MAX_PAGES", 500).clamp(1, 100_000) as usize,
         }
     }
 }
@@ -43,7 +47,8 @@ fn refuse(code: &'static str) -> OcrError {
 pub fn render(body: &[u8], page: usize, max_side: usize, l: &Limits) -> Result<(Img, usize), OcrError> {
     let internal = OcrError::new(500, "internal");
     let exe = std::env::current_exe().map_err(|_| internal)?;
-    let args = [page, max_side, l.memory_mb as usize, l.timeout.as_secs() as usize, body.len()].map(|v| v.to_string());
+    let args = [page, max_side, l.memory_mb as usize, l.timeout.as_secs() as usize, body.len(), l.max_pages]
+        .map(|v| v.to_string());
     let mut child = Command::new(exe)
         .arg(FLAG)
         .args(args)
@@ -87,6 +92,7 @@ pub fn render(body: &[u8], page: usize, max_side: usize, l: &Limits) -> Result<(
         Some(EXIT_ENCRYPTED) => return Err(refuse("encrypted_pdf")),
         Some(EXIT_NO_PAGE) => return Err(refuse("bad_page")),
         Some(EXIT_EMPTY) => return Err(refuse("empty_page")),
+        Some(EXIT_TOO_MANY_PAGES) => return Err(refuse("too_many_pages")),
         Some(c @ (EXIT_SANDBOX | EXIT_ARGS)) => {
             note("sandbox", Some(c));
             return Err(internal);
@@ -117,11 +123,11 @@ fn note(what: &str, code: Option<i32>) {
     eprintln!("{{\"event\":\"pdf_child\",\"result\":{},\"exit\":{code}}}", js(what, true));
 }
 
-/// The child's half. Arguments: page, max side, memory MB, CPU seconds, body length.
+/// The child's half. Arguments: page, max side, memory MB, CPU seconds, body length, most pages.
 pub fn child(args: &[String]) -> ! {
     let n =
         |i: usize| args.get(i).and_then(|a| a.parse::<usize>().ok()).unwrap_or_else(|| std::process::exit(EXIT_ARGS));
-    let (page, max_side, memory_mb, cpu_s, len) = (n(0), n(1), n(2), n(3), n(4));
+    let (page, max_side, memory_mb, cpu_s, len, max_pages) = (n(0), n(1), n(2), n(3), n(4), n(5));
     if lock_down(memory_mb as u64, cpu_s as u64).is_err() {
         std::process::exit(EXIT_SANDBOX); // fail closed: never parse a PDF without the limits
     }
@@ -129,7 +135,7 @@ pub fn child(args: &[String]) -> ! {
     if std::io::stdin().lock().take(len as u64).read_to_end(&mut body).is_err() || body.len() != len {
         std::process::exit(EXIT_ARGS);
     }
-    let code = match pdf::render_page(body, page, max_side) {
+    let code = match pdf::render_page(body, page, max_side, max_pages) {
         Ok((img, pages)) => {
             let mut out = std::io::stdout().lock();
             let head = [pages as u32, img.w as u32, img.h as u32];
@@ -146,6 +152,7 @@ pub fn child(args: &[String]) -> ! {
         Err(pdf::PdfError::Encrypted) => EXIT_ENCRYPTED,
         Err(pdf::PdfError::NoSuchPage) => EXIT_NO_PAGE,
         Err(pdf::PdfError::Empty) => EXIT_EMPTY,
+        Err(pdf::PdfError::TooManyPages) => EXIT_TOO_MANY_PAGES,
     };
     std::process::exit(code)
 }

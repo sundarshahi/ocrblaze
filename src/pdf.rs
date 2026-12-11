@@ -20,17 +20,23 @@ pub enum PdfError {
     NoSuchPage,
     /// the page has no area
     Empty,
+    /// more pages than the server reads from one PDF (OCRBLAZE_PDF_MAX_PAGES)
+    TooManyPages,
 }
 
 /// Page `page` (from 1) of `bytes`, BGR, its long side `max_side` (or smaller at 300 DPI), on white; and the
-/// document's page count.
-pub fn render_page(bytes: Vec<u8>, page: usize, max_side: usize) -> Result<(Img, usize), PdfError> {
+/// document's page count. A document of more than `max_pages` pages is refused before any page is drawn: a caller
+/// that reads every page would otherwise queue hours of work (a 3.6 MB PDF can claim 30,000 pages).
+pub fn render_page(bytes: Vec<u8>, page: usize, max_side: usize, max_pages: usize) -> Result<(Img, usize), PdfError> {
     let pdf = Pdf::new(bytes).map_err(|e| match e {
         LoadPdfError::Decryption(_) => PdfError::Encrypted,
         _ => PdfError::Invalid,
     })?;
     let pages = pdf.pages();
     let total = pages.len();
+    if total > max_pages {
+        return Err(PdfError::TooManyPages);
+    }
     let p = page.checked_sub(1).and_then(|i| pages.get(i)).ok_or(PdfError::NoSuchPage)?;
     let (w, h) = p.render_dimensions();
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 {
@@ -65,13 +71,19 @@ mod tests {
 
     /// A one-page PDF of `w` x `h` points with a black square at (10, 10)-(40, 40); offsets computed, not typed.
     pub fn tiny_pdf(w: u32, h: u32) -> Vec<u8> {
+        pages_pdf(w, h, 1)
+    }
+
+    /// `n` pages, each the page of `tiny_pdf`, sharing one content stream.
+    pub fn pages_pdf(w: u32, h: u32, n: usize) -> Vec<u8> {
         let stream = "0 0 0 rg 10 10 30 30 re f";
-        let objs = [
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", i + 4)).collect();
+        let mut objs = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents 4 0 R >>"),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")),
             format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
         ];
+        objs.extend((0..n).map(|_| format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents 3 0 R >>")));
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offs = Vec::new();
         for (i, o) in objs.iter().enumerate() {
@@ -89,7 +101,7 @@ mod tests {
 
     #[test]
     fn renders_capped_bgr_on_white() {
-        let (img, pages) = render_page(tiny_pdf(612, 792), 1, 2000).unwrap();
+        let (img, pages) = render_page(tiny_pdf(612, 792), 1, 2000, 500).unwrap();
         assert_eq!(pages, 1);
         assert_eq!((img.w, img.h, img.c), (1545, 2000, 3)); // 792 pt -> 2000 px
         assert_eq!(&img.d[..3], &[255, 255, 255]); // top left: white
@@ -100,21 +112,27 @@ mod tests {
 
     #[test]
     fn small_page_stops_at_300_dpi() {
-        let (img, _) = render_page(tiny_pdf(144, 72), 1, 2000).unwrap();
+        let (img, _) = render_page(tiny_pdf(144, 72), 1, 2000, 500).unwrap();
         assert_eq!((img.w, img.h), (600, 300));
     }
 
     #[test]
     fn rounds_to_whole_pixels_not_down() {
         // 3 x 4.33 inches at 300 dpi: 216 * 300/72 is 899.99994 in f32
-        let (img, _) = render_page(tiny_pdf(216, 312), 1, 4000).unwrap();
+        let (img, _) = render_page(tiny_pdf(216, 312), 1, 4000, 500).unwrap();
         assert_eq!((img.w, img.h), (900, 1300));
     }
 
     #[test]
+    fn refuses_more_pages_than_allowed_before_drawing_any() {
+        assert_eq!(render_page(pages_pdf(612, 792, 3), 1, 2000, 2).unwrap_err(), PdfError::TooManyPages);
+        assert_eq!(render_page(pages_pdf(612, 792, 3), 3, 2000, 3).unwrap().1, 3);
+    }
+
+    #[test]
     fn refusals() {
-        assert_eq!(render_page(b"not a pdf".to_vec(), 1, 2000).unwrap_err(), PdfError::Invalid);
-        assert_eq!(render_page(tiny_pdf(612, 792), 2, 2000).unwrap_err(), PdfError::NoSuchPage);
-        assert_eq!(render_page(tiny_pdf(612, 792), 0, 2000).unwrap_err(), PdfError::NoSuchPage);
+        assert_eq!(render_page(b"not a pdf".to_vec(), 1, 2000, 500).unwrap_err(), PdfError::Invalid);
+        assert_eq!(render_page(tiny_pdf(612, 792), 2, 2000, 500).unwrap_err(), PdfError::NoSuchPage);
+        assert_eq!(render_page(tiny_pdf(612, 792), 0, 2000, 500).unwrap_err(), PdfError::NoSuchPage);
     }
 }

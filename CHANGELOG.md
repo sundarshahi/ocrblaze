@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- One page can no longer keep every other caller waiting. The engine gives a page up `OCRBLAZE_PAGE_TIMEOUT_S`
+  (12) after it starts reading it, with 400 `page_too_slow`. A 390 KB picture of 1,000 short words held the engine for
+  18.3 s, and a receipt sent a second later was refused 503 `busy` at 15 s; now the picture is refused at 12.1 s and
+  the receipt is read (200 at 12.2 s). Ordinary pages are untouched: an A4 scan takes 7.1 s, as before.
+- A PDF page is drawn before it waits for the engine, under a lock of its own, so its child (up to
+  `OCRBLAZE_PDF_TIMEOUT_S`) no longer holds the engine or the decoding of pictures. A 3.5 KB PDF of nested forms held
+  both for the child's whole time limit. The page then waits with its pixels, at most `OCRBLAZE_MAX_SIDE` squared.
+- `OCRBLAZE_PDF_TIMEOUT_S` defaults to 5 (was 20): a scanned page draws in ~40 ms.
+- `OCRBLAZE_PDF_MAX_PAGES` (500): a PDF of more pages is refused (400 `too_many_pages`) before any page is drawn. A
+  3.6 MB PDF can claim 30,000 pages, which a caller reading every page would queue for days.
+
 ## 0.5.2 (2026-12-10)
 
 - A page that waits for the engine is no longer decoded while another page is read: it takes the engine first and

@@ -1,5 +1,6 @@
 //! ocrblaze: the HTTP OCR server (README.md, "Server"). Settings are OCRBLAZE_* environment variables.
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "pdf")]
 mod sandbox;
@@ -123,10 +124,10 @@ impl Backend for Server {
         (p.w, p.h)
     }
 
-    fn read(&self, p: &Img, red: bool) -> Result<Vec<Line>, OcrError> {
-        let lines = self.ocr().read_bgr(p, red).map_err(|_| INTERNAL);
+    fn read(&self, p: &Img, red: bool, until: Instant) -> Result<Vec<Line>, OcrError> {
+        let lines = self.ocr().read_bgr(p, red, until).map_err(|_| INTERNAL);
         trim();
-        let lines = lines?;
+        let lines = lines?.ok_or(OcrError::new(400, "page_too_slow"))?;
         Ok(lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect())
     }
 
@@ -241,7 +242,9 @@ fn bench(files: &[String]) {
         let page = page.unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
         let decode_ms = t.elapsed().as_millis();
         let t = std::time::Instant::now();
-        let lines = srv.read(&page, red).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
+        let lines = srv
+            .read(&page, red, Instant::now() + Duration::from_secs(3600))
+            .unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
         let ms = t.elapsed().as_millis();
         let texts: Vec<String> = lines.iter().map(|l| js(&l.text, false)).collect();
         let boxes: Vec<String> = lines.iter().map(|l| format!("{:?}", l.bx)).collect();
