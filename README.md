@@ -73,9 +73,11 @@ finder and may be missed, so it is off unless a request asks for it, and every o
 scanned pages; a PDF with a text layer is better read as text by the caller. The page is drawn by
 [hayro](https://github.com/LaurenzV/hayro) in a child process that first caps its own memory, CPU time, files and
 processes and, on Linux, keeps only read, write, memory and exit (seccomp: no open, no socket, no exec); the server
-kills it at `OCRBLAZE_PDF_TIMEOUT_S`. A PDF that loops, explodes or crashes the renderer costs that one page, never
-the server. Refusals are 400: `bad_page` (missing page, page 0, past the end, repeated), `bad_pdf`, `encrypted_pdf`,
-`empty_page`, `pdf_too_slow`, `unreadable_pdf` (the child ran out of memory or CPU, or crashed). A PDF without
+kills it at `OCRBLAZE_PDF_TIMEOUT_S`. The page is drawn before it waits for the engine, so a slow PDF never holds up
+pictures. A PDF that loops, explodes or crashes the renderer costs that one page, never the server. Refusals are 400:
+`bad_page` (missing page, page 0, past the end, repeated), `bad_pdf`, `encrypted_pdf`, `empty_page`, `pdf_too_slow`,
+`too_many_pages` (more than `OCRBLAZE_PDF_MAX_PAGES`), `unreadable_pdf` (the child ran out of memory or CPU, or
+crashed). A PDF without
 `page=` is 415, as on the other routes.
 
 Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answers 200; the image's HEALTHCHECK),
@@ -100,11 +102,13 @@ each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 | `OCRBLAZE_DECODE_MEMORY_MB` | `0` (no limit) | a picture whose decode would hold more (by the pixel: 3 bytes; CMYK JPEG 4; a progressive JPEG 2 more for each colour at full size; WebP lossless 7, with alpha 8, animated 16): 413 `too_large`, refused before decoding. Under a container memory cap, set it to the cap less ~60 MB, less `OCRBLAZE_MAX_BYTES` for each page that may wait (`OCRBLAZE_MAX_PENDING` − 1), so a big lossless WebP is refused instead of killing the server |
 | `OCRBLAZE_MAX_BYTES` | `4194304` | larger bodies: 413 |
 | `OCRBLAZE_PDF_MAX_BYTES` | `0` (PDFs refused, 415) | largest PDF `/ocr?page=N` takes; larger: 413 |
-| `OCRBLAZE_PDF_TIMEOUT_S` | `20` | the PDF child is killed after this (400 `pdf_too_slow`) |
+| `OCRBLAZE_PDF_TIMEOUT_S` | `5` | the PDF child is killed after this (400 `pdf_too_slow`); a scanned page draws in ~40 ms |
+| `OCRBLAZE_PDF_MAX_PAGES` | `500` | a PDF of more pages is refused, whatever page is asked for (400 `too_many_pages`) |
 | `OCRBLAZE_PDF_MEMORY_MB` | `512` | the PDF child's address-space limit |
 | `OCRBLAZE_MAX_PENDING` / `OCRBLAZE_CROP_MAX_PENDING` | `4` / `4` | requests queued for the engine (the one being read included) / for crops; more: 503 `busy`. A page waiting for the engine holds only its upload, at most `OCRBLAZE_MAX_BYTES`; it is decoded when its turn comes. Under a tight memory cap, `2` (one read, one waiting) lets a picture that arrives during a long run of pages wait instead of being refused: two 39 MP JPEGs of 19 MB sent at once peaked at 197 MiB, one alone at 179 MiB (arm64, 256 MiB cap, `OCRBLAZE_THREADS=2`) |
 | `OCRBLAZE_MAX_CONNECTIONS` | `16` | open connections; more: 503 `busy` |
 | `OCRBLAZE_QUEUE_WAIT_S` | `15` | longest wait in the queue before 503 `busy` |
+| `OCRBLAZE_PAGE_TIMEOUT_S` | `12` | longest the engine reads one page; past it, 400 `page_too_slow`. Keep it below `OCRBLAZE_QUEUE_WAIT_S`, so a page waiting behind one given up is still read. An A4 page of text takes ~7 s on 2 threads (arm64) |
 | `OCRBLAZE_HEADER_TIMEOUT_S` / `OCRBLAZE_BODY_TIMEOUT_S` / `OCRBLAZE_IO_TIMEOUT_S` | `5` / `5` / `10` | slow clients are closed |
 | `ORT_DYLIB_PATH` | | ONNX Runtime library (`load-dynamic` builds; the image sets it) |
 

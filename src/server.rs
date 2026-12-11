@@ -66,7 +66,8 @@ pub trait Backend: Send + Sync + 'static {
     fn dims(&self, page: &Self::Page) -> (usize, usize);
     /// The engine on the whole page. The server holds the engine lock: one read/line call at a time.
     /// `red` (`/ocr?channel=red`): the text finder sees the page's red channel alone; lines are read from the page.
-    fn read(&self, page: &Self::Page, red: bool) -> Result<Vec<Line>, OcrError>;
+    /// Past `until` (OCRBLAZE_PAGE_TIMEOUT_S after the read starts) the page is given up: 400 page_too_slow.
+    fn read(&self, page: &Self::Page, red: bool, until: Instant) -> Result<Vec<Line>, OcrError>;
     /// The recogniser alone on `rect` (x0, y0, x1, y1): line_crop's rectangle, already padded and clipped by the
     /// server. ("", 0.0) when nothing is read; the score already rounded to 4 digits. Under the engine lock.
     fn line(&self, page: &Self::Page, rect: [u32; 4]) -> Result<(String, f64), OcrError>;
@@ -77,7 +78,8 @@ pub trait Backend: Send + Sync + 'static {
     /// (640, max(1, int(h * (640 / w)))), and encode PNG (failure is 500 internal). Under the decoding lock.
     fn crop_png(&self, page: &Self::Page, rect: [u32; 4], redact: &[[u32; 4]]) -> Result<Vec<u8>, OcrError>;
     /// Page `page` (from 1) of a PDF, as decode() gives a picture (capped, then turned), and the document's page
-    /// count. Only /ocr takes PDFs, and only with OCRBLAZE_PDF_MAX_BYTES set. Under the decoding lock.
+    /// count. Only /ocr takes PDFs, and only with OCRBLAZE_PDF_MAX_BYTES set. Under the rendering lock, without the
+    /// engine: the child may take OCRBLAZE_PDF_TIMEOUT_S.
     fn decode_pdf(&self, _body: &[u8], _page: usize, _quarter: i32) -> Result<(Self::Page, usize), OcrError> {
         Err(OcrError::new(415, "unsupported_type"))
     }
@@ -153,6 +155,7 @@ struct Settings {
     body_s: f64,
     io_s: f64,
     queue_s: f64,
+    page_s: f64,
     max_pending: usize,
     crop_max_pending: usize,
     max_connections: usize,
@@ -181,6 +184,8 @@ impl Settings {
             body_s: env_float("OCRBLAZE_BODY_TIMEOUT_S", 5.0),
             io_s: env_float("OCRBLAZE_IO_TIMEOUT_S", 10.0),
             queue_s: env_float("OCRBLAZE_QUEUE_WAIT_S", 15.0),
+            // below the queue wait: a page that waits behind one given up is still read
+            page_s: env_float("OCRBLAZE_PAGE_TIMEOUT_S", 12.0),
             max_pending: count("OCRBLAZE_MAX_PENDING", 4),
             crop_max_pending: count("OCRBLAZE_CROP_MAX_PENDING", 4),
             max_connections: count("OCRBLAZE_MAX_CONNECTIONS", 16),
@@ -715,6 +720,7 @@ struct Ctx<B: Backend> {
     pending: Arc<Sem>,
     crop_pending: Arc<Sem>,
     decoding: Arc<Sem>, // one page decodes at a time, so waiting requests hold compressed bodies, not pixels
+    rendering: Arc<Sem>, // one PDF page is drawn at a time, apart from pictures' decoding and the engine
     engine: Arc<Sem>,
 }
 
@@ -1083,17 +1089,21 @@ impl<B: Backend> Conn<'_, B> {
     fn wait(&self, s: &Arc<Sem>, until: Instant) -> Result<Permit, Fail> {
         acquire(s, Some(until)).ok_or(Fail::Ocr(E_BUSY))
     }
-    /// The page and its PDF's page count (0 for a picture), decoded under the decoding lock.
+    /// The page and its PDF's page count (0 for a picture), decoded under the decoding lock (a PDF page under the
+    /// rendering lock: its child may take OCRBLAZE_PDF_TIMEOUT_S, and pictures need not wait for it).
     fn decoded(&self, body: &[u8], src: Src, until: Instant, quarter: i32) -> Result<(B::Page, usize), Fail> {
-        let _lock = self.wait(&self.c.decoding, until)?;
+        let lock = if matches!(src, Src::Pdf(_)) { &self.c.rendering } else { &self.c.decoding };
+        let _lock = self.wait(lock, until)?;
         Ok(match src {
             Src::Image(ctype) => (self.c.b.decode(body, ctype, quarter)?, 0),
             Src::Pdf(page) => self.c.b.decode_pdf(body, page, quarter)?,
         })
     }
 
-    /// /ocr and /rotate. A page that waits for the engine holds only its upload (OCRBLAZE_MAX_BYTES), never pixels:
-    /// it is decoded once the engine is its. Each wait ends OCRBLAZE_QUEUE_WAIT_S after it starts.
+    /// /ocr and /rotate. A picture that waits for the engine holds only its upload (OCRBLAZE_MAX_BYTES), never pixels:
+    /// it is decoded once the engine is its. A PDF page is drawn first and then waits with its pixels (at most
+    /// OCRBLAZE_MAX_SIDE squared), so its child never holds the engine. Each wait ends OCRBLAZE_QUEUE_WAIT_S after it
+    /// starts.
     fn page(
         &mut self,
         st: &mut St,
@@ -1114,8 +1124,15 @@ impl<B: Backend> Conn<'_, B> {
         };
         st.pending = Some(acquire(&self.c.pending, None).ok_or(E_BUSY)?);
         let body = self.read_body(st, length)?;
+        let drawn = match src {
+            Src::Pdf(_) => Some(self.decoded(&body, src, after(self.c.s.queue_s), quarter)?),
+            Src::Image(_) => None,
+        };
         let engine = if route == "/rotate" { None } else { Some(self.wait(&self.c.engine, after(self.c.s.queue_s))?) };
-        let (page, pages) = self.decoded(&body, src, after(self.c.s.queue_s), quarter)?;
+        let (page, pages) = match drawn {
+            Some(drawn) => drawn,
+            None => self.decoded(&body, src, after(self.c.s.queue_s), quarter)?,
+        };
         drop(body);
         if route == "/rotate" {
             let jpeg = self.c.b.rotated_jpeg(&page)?; // no engine wait
@@ -1123,7 +1140,7 @@ impl<B: Backend> Conn<'_, B> {
         }
         let lines = {
             let t = Instant::now();
-            let lines = self.c.b.read(&page, red)?;
+            let lines = self.c.b.read(&page, red, after(self.c.s.page_s))?;
             st.page_ms = Some(ms(t));
             lines
         };
@@ -1311,6 +1328,7 @@ pub fn serve<B: Backend>(build: impl FnOnce() -> B) -> io::Result<()> {
         pending: sem(s.max_pending),
         crop_pending: sem(s.crop_max_pending),
         decoding: sem(1),
+        rendering: sem(1),
         engine: sem(1),
         wd: Watchdog::default(),
         next: AtomicU64::new(0),
@@ -1451,7 +1469,7 @@ mod tests {
             fn dims(&self, _: &()) -> (usize, usize) {
                 (1, 1)
             }
-            fn read(&self, _: &(), _: bool) -> Result<Vec<Line>, OcrError> {
+            fn read(&self, _: &(), _: bool, _: Instant) -> Result<Vec<Line>, OcrError> {
                 self.reads.fetch_add(1, SeqCst);
                 let mut open = self.open.lock().unwrap();
                 while !*open {
@@ -1483,6 +1501,7 @@ mod tests {
             body_s: 5.0,
             io_s: 10.0,
             queue_s: 15.0,
+            page_s: 12.0,
             max_pending: 2,
             crop_max_pending: 1,
             max_connections: 4,
@@ -1494,6 +1513,7 @@ mod tests {
             pending: sem(s.max_pending),
             crop_pending: sem(1),
             decoding: sem(1),
+            rendering: sem(1),
             engine: sem(1),
             wd: Watchdog::default(),
             next: AtomicU64::new(0),
@@ -1536,6 +1556,167 @@ mod tests {
             assert!(r.join().unwrap().starts_with("HTTP/1.1 200 "));
         }
         assert_eq!(ctx.b.decodes.load(SeqCst), 2);
+    }
+
+    /// Settings for the tests' servers: one engine, two pages waiting, PDFs up to 1 KiB.
+    fn test_settings(token: &str) -> Settings {
+        Settings {
+            host: String::new(),
+            port: 0,
+            threads: 1,
+            max_side: 2000,
+            det_max_side: 0,
+            max_bytes: 1024,
+            pdf_max_bytes: 1024,
+            max_pixels: 1,
+            header_s: 5.0,
+            body_s: 5.0,
+            io_s: 10.0,
+            queue_s: 15.0,
+            page_s: 12.0,
+            max_pending: 2,
+            crop_max_pending: 1,
+            max_connections: 4,
+            token: Some(token.as_bytes().to_vec()),
+        }
+    }
+
+    /// Serves `b` on a local port; posts `body` as `ctype` to `path` on its own thread, giving back the answer.
+    fn test_server<B: Backend + Send + Sync + 'static>(
+        b: B,
+        s: Settings,
+    ) -> (Arc<Ctx<B>>, impl Fn(&str, &str) -> thread::JoinHandle<String>) {
+        let token = String::from_utf8(s.token.clone().unwrap()).unwrap();
+        let ctx = Arc::new(Ctx {
+            b,
+            slots: sem(4),
+            pending: sem(s.max_pending),
+            crop_pending: sem(1),
+            decoding: sem(1),
+            rendering: sem(1),
+            engine: sem(1),
+            wd: Watchdog::default(),
+            next: AtomicU64::new(0),
+            s,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = ctx.clone();
+        thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let c = c.clone();
+                thread::spawn(move || connection(&c, sock));
+            }
+        });
+        let post = move |path: &str, ctype: &str| {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Type: {ctype}\r\nContent-Length: 3\r\n\r\nabc"
+            );
+            thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(head.as_bytes()).unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).unwrap();
+                out
+            })
+        };
+        (ctx, post)
+    }
+
+    /// A PDF page is drawn without the engine (its child may take OCRBLAZE_PDF_TIMEOUT_S): a picture sent meanwhile
+    /// is read at once. Audit 2026-12-11: a 3.5 KB PDF held the engine for the child's whole time limit.
+    #[test]
+    fn a_pdf_is_drawn_without_holding_the_engine() {
+        #[derive(Default)]
+        struct Gate {
+            drawing: AtomicBool,
+            reads: AtomicU64,
+            open: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Backend for Gate {
+            type Page = ();
+            fn decode(&self, _: &[u8], _: &str, _: i32) -> Result<(), OcrError> {
+                Ok(())
+            }
+            fn decode_pdf(&self, _: &[u8], _: usize, _: i32) -> Result<((), usize), OcrError> {
+                self.drawing.store(true, SeqCst);
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.cv.wait(open).unwrap();
+                }
+                Ok(((), 1))
+            }
+            fn dims(&self, _: &()) -> (usize, usize) {
+                (1, 1)
+            }
+            fn read(&self, _: &(), _: bool, _: Instant) -> Result<Vec<Line>, OcrError> {
+                self.reads.fetch_add(1, SeqCst);
+                Ok(vec![])
+            }
+            fn line(&self, _: &(), _: [u32; 4]) -> Result<(String, f64), OcrError> {
+                Ok((String::new(), 0.0))
+            }
+            fn rotated_jpeg(&self, _: &()) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+            fn crop_png(&self, _: &(), _: [u32; 4], _: &[[u32; 4]]) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+        }
+        let (ctx, post) = test_server(Gate::default(), test_settings(&"t".repeat(TOKEN_MIN)));
+        let pdf = post("/ocr?page=1", PDF);
+        let until = after(5.0);
+        while !ctx.b.drawing.load(SeqCst) {
+            assert!(left(until).is_some(), "the PDF page was never drawn");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let picture = post("/ocr", "image/png");
+        let read = picture.join().unwrap();
+        assert!(read.starts_with("HTTP/1.1 200 "), "{read}");
+        assert_eq!(ctx.b.reads.load(SeqCst), 1);
+        *ctx.b.open.lock().unwrap() = true;
+        ctx.b.cv.notify_all();
+        assert!(pdf.join().unwrap().starts_with("HTTP/1.1 200 "));
+    }
+
+    /// The engine reads a page until OCRBLAZE_PAGE_TIMEOUT_S after it starts, then gives up on it (400
+    /// page_too_slow), so one dense page can't keep everyone else waiting past OCRBLAZE_QUEUE_WAIT_S.
+    #[test]
+    fn a_page_is_read_until_its_time_limit() {
+        #[derive(Default)]
+        struct Slow {
+            left: Mutex<Option<Duration>>,
+        }
+        impl Backend for Slow {
+            type Page = ();
+            fn decode(&self, _: &[u8], _: &str, _: i32) -> Result<(), OcrError> {
+                Ok(())
+            }
+            fn dims(&self, _: &()) -> (usize, usize) {
+                (1, 1)
+            }
+            fn read(&self, _: &(), _: bool, until: Instant) -> Result<Vec<Line>, OcrError> {
+                *self.left.lock().unwrap() = left(until);
+                Err(OcrError::new(400, "page_too_slow"))
+            }
+            fn line(&self, _: &(), _: [u32; 4]) -> Result<(String, f64), OcrError> {
+                Ok((String::new(), 0.0))
+            }
+            fn rotated_jpeg(&self, _: &()) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+            fn crop_png(&self, _: &(), _: [u32; 4], _: &[[u32; 4]]) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+        }
+        let mut s = test_settings(&"t".repeat(TOKEN_MIN));
+        s.page_s = 2.0;
+        let (ctx, post) = test_server(Slow::default(), s);
+        let out = post("/ocr", "image/png").join().unwrap();
+        assert!(out.starts_with("HTTP/1.1 400 ") && out.contains("page_too_slow"), "{out}");
+        let given = ctx.b.left.lock().unwrap().expect("a time limit");
+        assert!(given > Duration::from_millis(1500) && given <= Duration::from_secs(2), "{given:?}");
     }
 
     #[test]

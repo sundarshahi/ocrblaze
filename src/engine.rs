@@ -7,6 +7,7 @@
 //!   recogniser          crops in np.argsort order of width/height, batches of 6 padded to the batch's widest
 //!   output              boxes back to the page (padding off, ratio), empty texts dropped
 use std::borrow::Cow;
+use std::time::Instant;
 
 use ort::{session::Session, value::TensorRef};
 
@@ -78,6 +79,13 @@ impl Engine {
     /// The page's lines: text, box in the page's pixels (rounded to 0.1 like the Python reference), score (rounded to 0.0001).
     /// `red`: the detector sees the page's red channel alone; the lines are still cut from the page as it is.
     pub fn read(&mut self, page: &Img, red: bool) -> ort::Result<Vec<Line>> {
+        Ok(self.read_until(page, red, None)?.unwrap_or_default())
+    }
+
+    /// [`Engine::read`], given up past `until`: `None`. The clock is looked at after the detector and before each
+    /// group of lines the recogniser reads (at most a few hundred milliseconds apart), so a page of a thousand lines
+    /// ends near `until` rather than after them all.
+    pub fn read_until(&mut self, page: &Img, red: bool, until: Option<Instant>) -> ort::Result<Option<Vec<Line>>> {
         let (img, ratio_h, ratio_w) = bounds(page);
         let (img, top) = pad(img);
         let boxes = if red {
@@ -88,30 +96,32 @@ impl Engine {
             self.detect(&img)?
         };
         if boxes.is_empty() {
-            return Ok(vec![]);
+            return Ok(Some(vec![]));
         }
         let crops: Vec<Img> = boxes.iter().map(|b| cvimg::get_rotate_crop_image(&img, *b)).collect();
-        let texts = self.recognise(&crops)?;
+        let Some(texts) = self.recognise(&crops, until)? else { return Ok(None) };
         drop(crops);
         let (ow, oh) = (page.w as f32, page.h as f32);
-        Ok(boxes
-            .iter()
-            .zip(texts)
-            .filter(|(_, (t, _))| !t.chars().all(py::isspace))
-            .map(|(b, (text, score))| {
-                // map_boxes_to_original, in float32 like the numpy array: padding off, then the preprocess ratio
-                let bx = b.map(|[x, y]| {
-                    let (x, y) = (x * ratio_w as f32, (y - top as f32) * ratio_h as f32);
-                    [py::round(x.clamp(0.0, ow) as f64, 1), py::round(y.clamp(0.0, oh) as f64, 1)]
-                });
-                Line { text, bbox: bx, score: py::round(score, 4) }
-            })
-            .collect())
+        Ok(Some(
+            boxes
+                .iter()
+                .zip(texts)
+                .filter(|(_, (t, _))| !t.chars().all(py::isspace))
+                .map(|(b, (text, score))| {
+                    // map_boxes_to_original, in float32 like the numpy array: padding off, then the preprocess ratio
+                    let bx = b.map(|[x, y]| {
+                        let (x, y) = (x * ratio_w as f32, (y - top as f32) * ratio_h as f32);
+                        [py::round(x.clamp(0.0, ow) as f64, 1), py::round(y.clamp(0.0, oh) as f64, 1)]
+                    });
+                    Line { text, bbox: bx, score: py::round(score, 4) }
+                })
+                .collect(),
+        ))
     }
 
     /// The recogniser alone on one crop (the Python reference's /line): (text, score rounded to 0.0001).
     pub fn line(&mut self, crop: &Img) -> ort::Result<(String, f64)> {
-        let (t, s) = self.recognise(std::slice::from_ref(crop))?.remove(0);
+        let (t, s) = self.recognise(std::slice::from_ref(crop), None)?.unwrap_or_default().remove(0);
         Ok((t, py::round(s, 4)))
     }
 
@@ -141,7 +151,8 @@ impl Engine {
     }
 
     /// TextRecognizer + CTCLabelDecode: (text, mean confidence rounded like numpy) per crop, in the crops' order.
-    fn recognise(&mut self, crops: &[Img]) -> ort::Result<Vec<(String, f64)>> {
+    /// `None` once `until` has passed.
+    fn recognise(&mut self, crops: &[Img], until: Option<Instant>) -> ort::Result<Option<Vec<(String, f64)>>> {
         let ratios: Vec<f64> = crops.iter().map(|c| c.w as f64 / c.h as f64).collect();
         let order = py::argsort(&ratios);
         let mut out = vec![(String::new(), 0.0); crops.len()];
@@ -153,6 +164,9 @@ impl Engine {
             // REC_COLS columns: six ordinary lines at once (speed), wide ones fewer at a time (memory grows with columns)
             let per = (REC_COLS / bw).clamp(1, REC_BATCH);
             for sub in batch.chunks(per) {
+                if until.is_some_and(|u| Instant::now() >= u) {
+                    return Ok(None);
+                }
                 let mut t = vec![0f32; sub.len() * 3 * plane];
                 for (bi, &i) in sub.iter().enumerate() {
                     let rw = ((REC_H as f64 * ratios[i]).ceil() as usize).min(bw);
@@ -191,6 +205,6 @@ impl Engine {
                 }
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }

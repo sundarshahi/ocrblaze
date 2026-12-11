@@ -269,8 +269,9 @@ impl Ocr {
 
     /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy; `red` as `/ocr?channel=red`.
     #[doc(hidden)]
-    pub fn read_bgr(&mut self, page: &Img, red: bool) -> ort::Result<Vec<Line>> {
-        self.engine.read(page, red)
+    /// Given up past `until`: `None`.
+    pub fn read_bgr(&mut self, page: &Img, red: bool, until: std::time::Instant) -> ort::Result<Option<Vec<Line>>> {
+        self.engine.read_until(page, red, Some(until))
     }
 
     #[doc(hidden)]

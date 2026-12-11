@@ -33,8 +33,8 @@ REF = Reference(MODELS)
 
 def start():
     env = dict(os.environ, OCRBLAZE_SERVICE_TOKEN=TOKEN, OCRBLAZE_HOST="127.0.0.1", OCRBLAZE_QUEUE_WAIT_S="120",
-               OCRBLAZE_BODY_TIMEOUT_S="60", OCRBLAZE_PORT=str(RS), OCRBLAZE_MODEL_DIR=MODELS,
-               OCRBLAZE_RECOGNIZER=REC)
+               OCRBLAZE_PAGE_TIMEOUT_S="120", OCRBLAZE_BODY_TIMEOUT_S="60", OCRBLAZE_PORT=str(RS),
+               OCRBLAZE_MODEL_DIR=MODELS, OCRBLAZE_RECOGNIZER=REC)
     proc = subprocess.Popen([RUST], env=env, stderr=subprocess.DEVNULL)
     for _ in range(240):
         try:
