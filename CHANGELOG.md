@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.3 (2026-12-12)
 
 - One page can no longer keep every other caller waiting. The engine gives a page up `OCRBLAZE_PAGE_TIMEOUT_S`
   (12) after it starts reading it, with 400 `page_too_slow`. A 390 KB picture of 1,000 short words held the engine for
