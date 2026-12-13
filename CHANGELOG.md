@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-13)
 
 - `/ocr?orient=auto` reads a page that was sent turned, with no other model, and answers with `"rotate"`: the
   clockwise turn it applied (0, 90, 180 or 270, what `/rotate` takes), or `null` when it is not sure and read the page
