@@ -18,12 +18,16 @@ const HELP: &str = "ocrblaze: PaddleOCR (PP-OCRv5) over HTTP
 Usage:
   ocrblaze                 serve (settings: OCRBLAZE_* environment variables, README.md)
   ocrblaze --health        exit 0 if this machine's server answers GET /health with 200
-  ocrblaze --bench FILE..  read each page once (a PDF: page 1), print one JSON line per page (size, ms, memory, lines)
+  ocrblaze --bench FILE..  read each page once (a PDF: page 1), print one JSON line per page (size, ms, CPU ms,
+                           memory, lines; OCRBLAZE_BENCH_LAYOUT=1: as /ocr?layout=1, with block and table counts)
   ocrblaze --memory-peak   print this container's cgroup memory peak in bytes
+  ocrblaze --rss-peak      print the peak resident memory (VmHWM) of this container's server (pid 1) in bytes
   ocrblaze --help | --version";
 
 struct Server {
     ocr: Mutex<Ocr>,
+    #[cfg(feature = "layout")]
+    layout: Option<std::path::PathBuf>,
     max_side: usize,
     max_pixels: u64,
     max_decode: u64,
@@ -46,21 +50,28 @@ impl Server {
             t => t.max(32) as usize,
         };
         config.det_max_side = env_int("OCRBLAZE_DET_MAX_SIDE", 0).max(0) as usize;
+        #[cfg(feature = "layout")]
+        {
+            config.layout_dir = std::env::var_os("OCRBLAZE_LAYOUT_DIR").filter(|d| !d.is_empty()).map(Into::into);
+            config.max_tables = env_int("OCRBLAZE_LAYOUT_MAX_TABLES", 8).max(0) as usize;
+            for f in config.layout_dir.iter().flat_map(|d| [d.join("layout.onnx"), d.join("table.onnx")]) {
+                if !f.is_file() {
+                    fatal(&format!("OCRBLAZE_LAYOUT_DIR: no {}", f.display()));
+                }
+            }
+        }
+        #[cfg(feature = "layout")]
+        let layout = config.layout_dir.clone();
         #[cfg(target_os = "linux")]
         let dir = config.models_dir.clone();
         let ocr = Ocr::new(config).unwrap_or_else(|e| fatal(&e.to_string()));
-        // ONNX Runtime has parsed the model files: their pages in the file cache count against a container's memory
-        // limit and are never read again
         #[cfg(target_os = "linux")]
-        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if let Ok(file) = std::fs::File::open(f.path()) {
-                use std::os::fd::AsRawFd;
-                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-            }
-        }
+        uncache(&dir);
         trim();
         Server {
             ocr: Mutex::new(ocr),
+            #[cfg(feature = "layout")]
+            layout,
             max_side: env_int("OCRBLAZE_MAX_SIDE", 2000) as usize,
             max_pixels: env_int("OCRBLAZE_MAX_PIXELS", 4_500_000) as u64,
             max_decode: (env_int("OCRBLAZE_DECODE_MEMORY_MB", 0).max(0) as u64) << 20,
@@ -71,6 +82,18 @@ impl Server {
 
     fn ocr(&self) -> std::sync::MutexGuard<'_, Ocr> {
         self.ocr.lock().unwrap_or_else(|e| e.into_inner()) // server.rs serialises calls; never contended
+    }
+}
+
+/// ONNX Runtime has parsed the model files: their pages in the file cache count against a container's memory limit
+/// and are never read again.
+#[cfg(target_os = "linux")]
+fn uncache(dir: &std::path::Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if let Ok(file) = std::fs::File::open(f.path()) {
+            use std::os::fd::AsRawFd;
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
     }
 }
 
@@ -107,6 +130,32 @@ impl Backend for Server {
         trim();
         let (lines, turn) = read?.ok_or(OcrError::new(400, "page_too_slow"))?;
         Ok((lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect(), turn))
+    }
+
+    #[cfg(feature = "layout")]
+    fn layout(&self) -> bool {
+        self.layout.is_some()
+    }
+
+    /// The layout models load on the first such page, then stay.
+    #[cfg(feature = "layout")]
+    fn read_layout(
+        &self,
+        p: &Img,
+        red: bool,
+        until: Instant,
+    ) -> Result<(Vec<Line>, ocrblaze::layout::Layout), OcrError> {
+        let mut ocr = self.ocr();
+        // loaded, then out of the file cache before the first page runs: the cache counts against a container's cap
+        let r = ocr.load_layout().and_then(|()| {
+            #[cfg(target_os = "linux")]
+            self.layout.iter().for_each(|d| uncache(d));
+            ocr.read_layout_bgr(p, red, Some(until))
+        });
+        drop(ocr);
+        trim();
+        let (lines, found) = r.map_err(|_| INTERNAL)?.ok_or(OcrError::new(400, "page_too_slow"))?;
+        Ok((lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect(), found))
     }
 
     fn line(&self, p: &Img, rect: [u32; 4]) -> Result<(String, f64), OcrError> {
@@ -170,6 +219,10 @@ fn main() {
             Ok(s) => return print!("{}", s.trim()),
             Err(e) => fatal(&format!("cgroup v2 memory.peak: {e}")),
         },
+        Some("--rss-peak") => match rss_peak("1") {
+            Some(b) => return print!("{b}"),
+            None => fatal("no VmHWM in /proc/1/status"),
+        },
         Some("--bench") if args.len() > 2 => return bench(&args[2..]),
         #[cfg(feature = "pdf")]
         Some(sandbox::FLAG) => sandbox::child(&args[2..]), // the server's own child: one PDF page, locked down
@@ -181,6 +234,21 @@ fn main() {
     if let Err(e) = server::serve(Server::load) {
         fatal(&e.kind().to_string());
     }
+}
+
+/// This process's CPU time (user + system), in milliseconds.
+fn cpu_ms() -> u64 {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
+    ms(u.ru_utime) + ms(u.ru_stime)
+}
+
+/// Peak resident memory (VmHWM) of /proc/`pid`, in bytes (Linux).
+fn rss_peak(pid: &str) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb = s.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.trim().trim_end_matches("kB").trim().parse::<u64>();
+    kb.ok().map(|k| k << 10)
 }
 
 /// GET /health on the configured port: 0 if it answers 200.
@@ -204,6 +272,8 @@ fn health() -> i32 {
 fn bench(files: &[String]) {
     let srv = Server::load();
     let red = std::env::var("OCRBLAZE_BENCH_CHANNEL").is_ok_and(|c| c == "red");
+    #[cfg(feature = "layout")]
+    let layout = std::env::var("OCRBLAZE_BENCH_LAYOUT").is_ok_and(|c| c == "1");
     for f in files {
         let body = std::fs::read(f).unwrap_or_else(|e| fatal(&format!("{f}: {e}")));
         let ext = f.rsplit('.').next().map(str::to_ascii_lowercase);
@@ -223,21 +293,33 @@ fn bench(files: &[String]) {
         let page = srv.decode(&body, ctype, 0);
         let page = page.unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
         let decode_ms = t.elapsed().as_millis();
-        let t = std::time::Instant::now();
-        let (lines, _) = srv
-            .read(&page, red, false, Instant::now() + Duration::from_secs(3600))
-            .unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
-        let ms = t.elapsed().as_millis();
+        let (t, cpu) = (std::time::Instant::now(), cpu_ms());
+        let until = Instant::now() + Duration::from_secs(3600);
+        #[cfg(feature = "layout")]
+        let (lines, found) = if layout {
+            let (l, found) = srv.read_layout(&page, red, until).unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
+            (l, format!(",\"blocks\":{},\"tables\":{}", found.blocks.len(), found.tables.len()))
+        } else {
+            (
+                srv.read(&page, red, false, until).unwrap_or_else(|_| fatal(&format!("{f}: read failed"))).0,
+                String::new(),
+            )
+        };
+        #[cfg(not(feature = "layout"))]
+        let (lines, found) =
+            (srv.read(&page, red, false, until).unwrap_or_else(|_| fatal(&format!("{f}: read failed"))).0, "");
+        let (ms, cpu) = (t.elapsed().as_millis(), cpu_ms() - cpu);
         let texts: Vec<String> = lines.iter().map(|l| js(&l.text, false)).collect();
         let boxes: Vec<String> = lines.iter().map(|l| format!("{:?}", l.bx)).collect();
         let peak =
             std::fs::read_to_string("/sys/fs/cgroup/memory.peak").ok().and_then(|s| s.trim().parse::<u64>().ok());
         println!(
-            "{{\"page\":{},\"w\":{},\"h\":{},\"decode_ms\":{decode_ms},\"ms\":{ms},\"peak_mib\":{},\"texts\":[{}],\"boxes\":[{}],\"scores\":{:?}}}",
+            "{{\"page\":{},\"w\":{},\"h\":{},\"decode_ms\":{decode_ms},\"ms\":{ms},\"cpu_ms\":{cpu},\"peak_mib\":{},\"hwm_mib\":{}{found},\"texts\":[{}],\"boxes\":[{}],\"scores\":{:?}}}",
             js(f.rsplit('/').next().unwrap_or(f), false),
             page.w,
             page.h,
             peak.map_or("null".into(), |p| (p >> 20).to_string()),
+            rss_peak("self").map_or("null".into(), |p| (p >> 20).to_string()),
             texts.join(","),
             boxes.join(","),
             lines.iter().map(|l| l.score).collect::<Vec<_>>()

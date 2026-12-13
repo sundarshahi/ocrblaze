@@ -92,6 +92,21 @@ pub trait Backend: Send + Sync + 'static {
     fn decode_pdf(&self, _body: &[u8], _page: usize, _quarter: i32) -> Result<(Self::Page, usize), OcrError> {
         Err(OcrError::new(415, "unsupported_type"))
     }
+    /// Whether `/ocr?layout=1` can be answered (OCRBLAZE_LAYOUT_DIR is set); else it is 503 not_configured.
+    #[cfg(feature = "layout")]
+    fn layout(&self) -> bool {
+        false
+    }
+    /// read(), then the page's blocks and tables (`/ocr?layout=1`). Under the engine lock, within `until` too.
+    #[cfg(feature = "layout")]
+    fn read_layout(
+        &self,
+        _page: &Self::Page,
+        _red: bool,
+        _until: Instant,
+    ) -> Result<(Vec<Line>, crate::layout::Layout), OcrError> {
+        Err(OcrError::new(503, "not_configured"))
+    }
 }
 
 // ---------------------------------------------------------------- settings (env, parsed like Python int()/float())
@@ -1125,12 +1140,22 @@ impl<B: Backend> Conn<'_, B> {
         started: Instant,
     ) -> Result<(), Fail> {
         let (query, pdf_page) = if route == "/ocr" { split_page(query)? } else { (query.to_string(), None) };
+        #[cfg(feature = "layout")]
+        let (query, layout) = if route == "/ocr" { split_layout(&query)? } else { (query, false) };
         let (query, red) = Self::flag(route, &query, "channel=red");
         let (query, orient) = Self::flag(route, &query, "orient=auto");
         if orient && !query.is_empty() {
             return Err(OcrError::new(400, "bad_rotate").into()); // a turn is either asked for or found, not both
         }
         let quarter = Self::quarter(st, route, &query)?;
+        #[cfg(feature = "layout")]
+        if layout && orient {
+            return Err(OcrError::new(400, "bad_layout").into());
+        }
+        #[cfg(feature = "layout")]
+        if layout && !self.c.b.layout() {
+            return Err(OcrError::new(503, "not_configured").into());
+        }
         let (ctype, length) = self.type_and_length(h, pdf_page.is_some())?;
         let src = match pdf_page {
             Some(n) if ctype == PDF => Src::Pdf(n),
@@ -1153,12 +1178,17 @@ impl<B: Backend> Conn<'_, B> {
             let jpeg = self.c.b.rotated_jpeg(&page)?; // no engine wait
             return self.send_ok(st, &jpeg, "image/jpeg", rid);
         }
-        let lines = {
-            let t = Instant::now();
-            let read = self.c.b.read(&page, red, orient, after(self.c.s.page_s))?;
-            st.page_ms = Some(ms(t));
-            read
+        let t = Instant::now();
+        #[cfg(feature = "layout")]
+        let (lines, extra) = if layout {
+            let (lines, found) = self.c.b.read_layout(&page, red, after(self.c.s.page_s))?;
+            ((lines, None), layout_json(&found))
+        } else {
+            (self.c.b.read(&page, red, orient, after(self.c.s.page_s))?, String::new())
         };
+        #[cfg(not(feature = "layout"))]
+        let (lines, extra) = (self.c.b.read(&page, red, orient, after(self.c.s.page_s))?, "");
+        st.page_ms = Some(ms(t));
         drop(engine);
         let (lines, turn) = lines;
         let (w, h) = match (self.c.b.dims(&page), turn) {
@@ -1185,7 +1215,7 @@ impl<B: Backend> Conn<'_, B> {
             of += &format!(", \"rotate\": {}", turn.map_or("null".to_string(), |t| t.to_string()));
         }
         let body = format!(
-            "{{\"lines\": [{}], \"width\": {w}, \"height\": {h}{of}, \"model\": {}, \"latency_ms\": {}}}",
+            "{{\"lines\": [{}]{extra}, \"width\": {w}, \"height\": {h}{of}, \"model\": {}, \"latency_ms\": {}}}",
             lines.join(", "),
             js(model_id(), false),
             ms(started)
@@ -1276,6 +1306,68 @@ fn split_page(query: &str) -> Result<(String, Option<usize>), Fail> {
         Ok(n) if n > 0 => Ok((rest.join("&"), Some(n))),
         _ => Err(OcrError::new(400, "bad_page").into()),
     }
+}
+
+/// /ocr's query without its `layout=1`, and whether it was there. Twice or any other value: 400 bad_layout.
+#[cfg(feature = "layout")]
+fn split_layout(query: &str) -> Result<(String, bool), Fail> {
+    let (asked, rest): (Vec<&str>, Vec<&str>) = query.split('&').partition(|p| p.starts_with("layout="));
+    match asked.as_slice() {
+        [] => Ok((query.to_string(), false)),
+        ["layout=1"] => Ok((rest.join("&"), true)),
+        _ => Err(OcrError::new(400, "bad_layout").into()),
+    }
+}
+
+/// `, "blocks": [...], "tables": [...]`, as json.dumps writes them.
+#[cfg(feature = "layout")]
+fn layout_json(l: &crate::layout::Layout) -> String {
+    let bx = |b: &[f64; 4]| format!("[{}]", b.map(pyf).join(", "));
+    let blocks: Vec<String> = l
+        .blocks
+        .iter()
+        .map(|b| {
+            let lines: Vec<String> = b.lines.iter().map(usize::to_string).collect();
+            format!(
+                "{{\"type\": {}, \"box\": {}, \"score\": {}, \"lines\": [{}]}}",
+                js(b.kind, false),
+                bx(&b.bbox),
+                b.score.map_or("null".into(), pyf),
+                lines.join(", ")
+            )
+        })
+        .collect();
+    let tables: Vec<String> = l
+        .tables
+        .iter()
+        .map(|t| {
+            let cells: Vec<String> = t
+                .cells
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{{\"row\": {}, \"col\": {}, \"rowspan\": {}, \"colspan\": {}, \"box\": {}, \"text\": {}}}",
+                        c.row,
+                        c.col,
+                        c.rowspan,
+                        c.colspan,
+                        c.bbox.as_ref().map_or("null".into(), bx),
+                        js(&c.text, false)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"box\": {}, \"rows\": {}, \"cols\": {}, \"cells\": [{}], \"html\": {}, \"markdown\": {}}}",
+                bx(&t.bbox),
+                t.rows,
+                t.cols,
+                cells.join(", "),
+                js(&t.html, false),
+                js(&t.markdown, false)
+            )
+        })
+        .collect();
+    format!(", \"blocks\": [{}], \"tables\": [{}]", blocks.join(", "), tables.join(", "))
 }
 
 fn connection<B: Backend>(c: &Ctx<B>, sock: TcpStream) {
@@ -1470,6 +1562,86 @@ mod tests {
         for bad in ["page=", "page=0", "page=-1", "page=1.5", "page=100000", "page=1&page=2", "page=%31"] {
             assert!(ok(bad).is_none(), "{bad}");
         }
+    }
+
+    #[cfg(feature = "layout")]
+    #[test]
+    fn layout_query() {
+        let ok = |q: &str| split_layout(q).ok();
+        assert_eq!(ok(""), Some((String::new(), false)));
+        assert_eq!(ok("layout=1"), Some((String::new(), true)));
+        assert_eq!(ok("rotate=90&layout=1&channel=red"), Some(("rotate=90&channel=red".into(), true)));
+        for bad in ["layout=", "layout=0", "layout=true", "layout=1&layout=1", "layout=%31"] {
+            assert!(ok(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// /ocr?layout=1: refused until configured, then the lines plus blocks and tables; nothing else changes.
+    #[cfg(feature = "layout")]
+    #[test]
+    fn layout_answers() {
+        use crate::layout::{Block, Cell, Layout, Table};
+        struct Lay(bool);
+        impl Backend for Lay {
+            type Page = ();
+            fn decode(&self, _: &[u8], _: &str, _: i32) -> Result<(), OcrError> {
+                Ok(())
+            }
+            fn dims(&self, _: &()) -> (usize, usize) {
+                (10, 20)
+            }
+            fn read(&self, _: &(), red: bool, _: bool, _: Instant) -> Result<(Vec<Line>, Option<u16>), OcrError> {
+                Ok((vec![Line { text: if red { "r" } else { "a" }.into(), bx: [[1.0, 2.0]; 4], score: 0.5 }], None))
+            }
+            fn line(&self, _: &(), _: [u32; 4]) -> Result<(String, f64), OcrError> {
+                Ok((String::new(), 0.0))
+            }
+            fn rotated_jpeg(&self, _: &()) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+            fn crop_png(&self, _: &(), _: [u32; 4], _: &[[u32; 4]]) -> Result<Vec<u8>, OcrError> {
+                Ok(vec![])
+            }
+            fn layout(&self) -> bool {
+                self.0
+            }
+            fn read_layout(&self, p: &(), red: bool, until: Instant) -> Result<(Vec<Line>, Layout), OcrError> {
+                let cell = Cell { row: 0, col: 0, rowspan: 1, colspan: 2, bbox: None, text: "a".into() };
+                let table = Table {
+                    bbox: [0.0, 1.5, 10.0, 20.0],
+                    rows: 1,
+                    cols: 2,
+                    cells: vec![cell],
+                    html: "<table><tr><td colspan=\"2\">a</td></tr></table>".into(),
+                    markdown: "| a |  |\n| --- | --- |".into(),
+                };
+                let blocks = vec![
+                    Block { kind: "table", bbox: [0.0, 1.5, 10.0, 20.0], score: Some(0.9731), lines: vec![0] },
+                    Block { kind: "text", bbox: [1.0, 2.0, 1.0, 2.0], score: None, lines: vec![] },
+                ];
+                Ok((self.read(p, red, false, until)?.0, Layout { blocks, tables: vec![table] }))
+            }
+        }
+        let body = |out: String| out.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+        let (_, post) = test_server(Lay(false), test_settings(&"t".repeat(TOKEN_MIN)));
+        assert_eq!(body(post("/ocr?layout=1", "image/png").join().unwrap()), r#"{"error": "not_configured"}"#);
+        assert_eq!(body(post("/ocr?layout=2", "image/png").join().unwrap()), r#"{"error": "bad_layout"}"#);
+        let plain = body(post("/ocr?channel=red", "image/png").join().unwrap());
+        assert!(plain.starts_with(r#"{"lines": [{"text": "r", "box": [[1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]], "score": 0.5}], "width": 10, "height": 20, "model": "#), "{plain}");
+        let (_, post) = test_server(Lay(true), test_settings(&"t".repeat(TOKEN_MIN)));
+        let got = body(post("/ocr?layout=1&channel=red&rotate=90", "image/png").join().unwrap());
+        let want = concat!(
+            r#"{"lines": [{"text": "r", "box": [[1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]], "score": 0.5}], "#,
+            r#""blocks": [{"type": "table", "box": [0.0, 1.5, 10.0, 20.0], "score": 0.9731, "lines": [0]}, "#,
+            r#"{"type": "text", "box": [1.0, 2.0, 1.0, 2.0], "score": null, "lines": []}], "#,
+            r#""tables": [{"box": [0.0, 1.5, 10.0, 20.0], "rows": 1, "cols": 2, "cells": [{"row": 0, "col": 0, "#,
+            r#""rowspan": 1, "colspan": 2, "box": null, "text": "a"}], "html": "<table><tr><td colspan=\"2\">a</td></tr></table>", "#,
+            r#""markdown": "| a |  |\n| --- | --- |"}], "width": 10, "height": 20, "model": "#
+        );
+        assert!(got.starts_with(want), "{got}");
+        assert_eq!(body(post("/ocr?layout=1&layout=1", "image/png").join().unwrap()), r#"{"error": "bad_layout"}"#);
+        assert_eq!(body(post("/ocr?layout=1&orient=auto", "image/png").join().unwrap()), r#"{"error": "bad_layout"}"#);
+        assert_eq!(body(post("/rotate?rotate=90&layout=1", "image/png").join().unwrap()), r#"{"error": "bad_rotate"}"#);
     }
 
     /// MAX_PENDING 2: the page that waits for the engine holds its upload, and is decoded only when its turn comes.

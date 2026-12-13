@@ -10,6 +10,30 @@
   upright page answers exactly as plain `/ocr` (66 of 66 identical), from the same detector pass, at a median 21%
   more recogniser work. It cannot be combined with `rotate=`, and a repeated `orient=auto` is refused (400
   `bad_rotate`). `Ocr::read_upright` is the same in the library.
+- Page layout and tables, opt in (`layout` feature, in the image; off until `OCRBLAZE_LAYOUT_DIR` holds
+  `layout.onnx` and `table.onnx`). `/ocr?layout=1` and `Ocr::read_layout` add `blocks` (Docling Heron's regions,
+  each line in exactly one) and `tables` (SLANet_plus: rows, columns, spanned cells with their boxes and text, HTML
+  and Markdown) to the same lines. It works with `rotate=`, `channel=red` and PDF `page=`; with `orient=auto` it is 400 `bad_layout`. Without the models:
+  503 `not_configured`; a repeated or other `layout=` value: 400 `bad_layout`. Answers without `layout=1` are
+  unchanged byte for byte. The models load on the first such request and stay; at most
+  `OCRBLAZE_LAYOUT_MAX_TABLES` (8) tables a page; the page timeout covers it.
+- Parity with the Python reference on the server's own lines (`parity/layout/compare.py`), 254 ParseBench-2 pages
+  (macOS arm64, ONNX Runtime 1.31.1, 2 threads): 6,066 / 6,066 regions (boxes equal, scores within 5e-5), every
+  block equal, 296 / 296 tables with the same HTML and cells. Scored with ParseBench's own metrics
+  (`parity/layout/score.py`): table_next 0.424 on 160 table pages, layout grounding 0.858 on 54 layout pages, a
+  table found on 2 of 40 prose pages; the reference scores the same (0.424, 0.858, 2/40).
+- Cost, linux/arm64 under Kiri, 30 ParseBench-2 pages (20 table, 6 layout, 4 prose), the models loaded by the first
+  page: peak resident memory (VmHWM) 137–141 → 208–224 MiB, +71 to +83 MiB over 3 runs; cgroup peak +63 to +85 MiB.
+  The check's generated pages: +75 MiB both ways. CPU at one thread, median +497 ms a page (OCR alone: 8.9 s),
+  227–540 ms on pages with no table, up to 1,146 ms with 7 tables. linux/amd64 (emulated under Kiri, 6 of the pages,
+  1 run; the whole detector, so a higher base): VmHWM 380 → 459 MiB (+79), cgroup peak 372 → 460 MiB (+88). Kept as
+  is: dropping the sessions after each page would give the memory back but parse 50 MB of models on every request;
+  ONNX Runtime's `session.disable_prepacking` saved ~19 MiB on Heron alone but nothing with both models loaded.
+- `check/check.sh` run 4 (with `LAYOUT_DIR`): the `layout=1` contract, and a 100 MiB cap on what layout adds to the
+  server's peak and the container's.
+- `--rss-peak` prints the server's VmHWM; `--bench` lines carry `cpu_ms` and `hwm_mib`, and
+  `OCRBLAZE_BENCH_LAYOUT=1` reads as `layout=1`.
+- `build/layout_models.py` builds both models from pinned sources and checks them against the pinned SHA-256s.
 
 ## 0.5.3 (2026-12-12)
 

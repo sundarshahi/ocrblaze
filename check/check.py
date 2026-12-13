@@ -5,6 +5,8 @@ Usage: OCRBLAZE_CHECK_TOKEN=... python3 -I check.py http://127.0.0.1:18869      
        python3 -I check.py http://127.0.0.1:18869 --no-token                       # a container with no token
 OCRBLAZE_CHECK_PDF=1: the container accepts PDFs (OCRBLAZE_PDF_MAX_BYTES=4194304); checks PDF pages instead of their
 refusal.
+OCRBLAZE_CHECK_LAYOUT=1: the container has the layout models (OCRBLAZE_LAYOUT_DIR); checks /ocr?layout=1 on a generated
+table instead of its refusal (503 not_configured).
 Stdlib only; the webp and downscale checks also need Pillow and are skipped without it. The token is never printed.
 """
 import base64
@@ -27,6 +29,7 @@ BASE = sys.argv[1].rstrip("/")
 NO_TOKEN = "--no-token" in sys.argv[2:]
 TOKEN = os.environ.get("OCRBLAZE_CHECK_TOKEN", "")
 PDF = os.environ.get("OCRBLAZE_CHECK_PDF") == "1"
+LAYOUT = os.environ.get("OCRBLAZE_CHECK_LAYOUT") == "1"
 MODEL = "pp-ocrv5-mobile-devanagari"
 MAX_CONNECTIONS, HEADER_TIMEOUT = 16, 5  # the service's defaults
 fails = []
@@ -107,6 +110,24 @@ def jpeg_scans(side, components, scans):
             + bytes((blocks * components + 7) // 8) + ac * scans + b"\xff\xd9")
 
 
+def table_page():
+    """A made-up price list (needs Pillow): a title, a sentence and a ruled table of 5 rows by 4 columns."""
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (1240, 1000), "white")
+    d = ImageDraw.Draw(img)
+    big, font = ImageFont.load_default(size=44), ImageFont.load_default(size=28)
+    d.text((80, 60), "Quarterly price list", font=big, fill="black")
+    d.text((80, 140), "Prices below are for the sample shop and change every quarter.", font=font, fill="black")
+    rows = [["Item", "Qty", "Price", "Total"], ["Paper", "12", "4.50", "54.00"], ["Pens", "30", "1.20", "36.00"],
+            ["Folders", "8", "2.75", "22.00"], ["Stapler", "2", "9.90", "19.80"]]
+    x0, y0, cw, rh = 80, 240, 270, 70
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            d.rectangle([x0 + c * cw, y0 + r * rh, x0 + (c + 1) * cw, y0 + (r + 1) * rh], outline="black", width=2)
+            d.text((x0 + c * cw + 20, y0 + r * rh + 20), text, font=font, fill="black")
+    return img, rows
+
+
 def pdf_file(objects):
     """A PDF from its objects' bodies (object 1 the catalog), with a correct xref."""
     out = bytearray(b"%PDF-1.7\n")
@@ -128,6 +149,19 @@ def pdf_one_page(content, resources=b"<< >>", extra=()):
 
 
 png = open(os.path.join(HERE, "specimen_receipt.png"), "rb").read()
+
+if "--read" in sys.argv[2:]:
+    # check.sh run 4: the same pages through a fresh server, as /ocr or /ocr?<QUERY>, for its memory comparison.
+    query = sys.argv[sys.argv.index("--read") + 1]
+    from PIL import Image
+    pages = [png]
+    for img in (table_page()[0], Image.open(BytesIO(png)).convert("RGB").resize((2000, 1400))):
+        buf = BytesIO()
+        img.save(buf, "PNG")
+        pages.append(buf.getvalue())
+    got = [call("POST", "/ocr" + (f"?{query}" if query else ""), p, "image/png", token=TOKEN)[0] for p in pages * 2]
+    expect(f"pages read as /ocr?{query}", got, [200] * len(got))
+    sys.exit(1 if fails else 0)
 
 if NO_TOKEN:
     # Fail closed: no token configured means not ready and every /ocr call refused, whatever is presented.
@@ -306,6 +340,49 @@ else:
                  "/line?box=50,1,1,50"):
         expect(f"line: bad geometry {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_geometry"}))
 
+    # Layout and tables: off (503) until OCRBLAZE_LAYOUT_DIR is set; then the lines as /ocr gives them, plus blocks
+    # and tables.
+    for path in ("/ocr?layout=0", "/ocr?layout=1&layout=1", "/ocr?layout=yes"):
+        expect(f"bad layout {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_layout"}))
+    if not LAYOUT:
+        expect("layout refused unless configured", call("POST", "/ocr?layout=1", png, "image/png", token=TOKEN),
+               (503, {"error": "not_configured"}))
+    else:
+        try:
+            from PIL import Image
+        except ImportError:
+            sys.exit("OCRBLAZE_CHECK_LAYOUT=1 needs Pillow (the check image)")
+        timg, rows = table_page()
+        buf = BytesIO()
+        timg.save(buf, "PNG")
+        tpng = buf.getvalue()
+        s, plain = call("POST", "/ocr", tpng, "image/png", token=TOKEN)
+        s, b = call("POST", "/ocr?layout=1", tpng, "image/png", token=TOKEN)
+        expect("layout: the lines are /ocr's", (s, b.get("lines")), (200, plain.get("lines")))
+        expect("layout: plain /ocr has no blocks", "blocks" in plain, False)
+        types = [k["type"] for k in b.get("blocks", [])]
+        n = len(b.get("lines", []))
+        expect("layout: a table block, and every line in exactly one block",
+               ("table" in types, sorted(i for k in b.get("blocks", []) for i in k["lines"])), (True, list(range(n))))
+        t = (b.get("tables") or [{}])[0]
+        grid = [["" for _ in range(t.get("cols", 0))] for _ in range(t.get("rows", 0))]
+        for c in t.get("cells", []):
+            grid[c["row"]][c["col"]] = c["text"]
+        print(f"     layout: blocks {types}, table {t.get('rows')} x {t.get('cols')}")
+        expect("layout: the table, cell by cell", grid, rows)
+        expect("layout: its Markdown", t.get("markdown", "").splitlines()[:3],
+               ["| Item | Qty | Price | Total |", "| --- | --- | --- | --- |", "| Paper | 12 | 4.50 | 54.00 |"])
+        expect("layout: its HTML", (t.get("html", "")[:7], t.get("html", "").count("<tr>")), ("<table>", 5))
+        # with the other options: the page turned (read back upright), the red channel
+        buf = BytesIO()
+        timg.rotate(90, expand=True).save(buf, "PNG")
+        s, b = call("POST", "/ocr?rotate=90&layout=1&channel=red", buf.getvalue(), "image/png", token=TOKEN)
+        expect("layout with rotate and channel=red", (s, b.get("width"), len(b.get("tables", []))), (200, 1240, 1))
+        if PDF:
+            buf = BytesIO()
+            timg.save(buf, "PDF", resolution=150.0)
+            s, b = call("POST", "/ocr?page=1&layout=1", buf.getvalue(), "application/pdf", token=TOKEN)
+            expect("layout on a pdf page", (s, b.get("page"), len(b.get("tables", []))), (200, 1, 1))
     if not PDF:
         expect("PDF refused unless switched on", call("POST", "/ocr", png, "application/pdf", token=TOKEN)[0], 415)
     else:

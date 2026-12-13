@@ -1,0 +1,50 @@
+tables/Goldman Sachs 10-k_page79.pdf
+tables/Apple 10-k_page45.pdf
+tables/SERFF_CA_random_pages 1_page115.pdf
+tables/SERFF_TX_random_pages 1_page706.pdf
+tables/1657221585_page6.pdf
+tables/203924_fb04e77929bf4bbc93dbd659653a4f01_page14.pdf
+tables/SERFF_CA_random_pages 1_page890.pdf
+tables/245804406-CV-Nevers-signé-EX_page10.pdf
+tables/Kimco-Realty-2023-Annual-Report-Web__p43_page1.pdf
+tables/SERFF_Interstate_random_pages_1__p277_page1.pdf
+tables/2023.02.07 Walmart Settlement Agreement_page300.pdf
+tables/SERFF_CA_random_pages 1_page37.pdf
+tables/BRWS-134565917_page877.pdf
+tables/1653739079_page40.pdf
+tables/222876fb_page28.pdf
+tables/SERFF_CA_random_pages 1_page179.pdf
+complex_table_headers/complex_header_173.pdf
+complex_table_headers/complex_header_046.pdf
+complex_table_headers/complex_header_122.pdf
+complex_table_headers/complex_header_058.pdf
+complex_table_headers/complex_header_174.pdf
+financial_tables/McD---2024-Annual-Report-to-Shareholders-2026-08-21_page17.pdf
+financial_tables/tsqa-2026-08-14_page1.pdf
+financial_tables/Tata-Sons-Annual-Report-FY26v1-2026-08-21_page124.pdf
+financial_tables/bh2-2026-08-14_page1.pdf
+financial_tables/zoo-2026-08-12_page4.pdf
+insurance_filing_tables/0247c3a71bb42c04_p13.pdf
+insurance_filing_tables/a9884993b5dacd83_p57.pdf
+insurance_filing_tables/abdbcdea092dfc9c_p11.pdf
+insurance_filing_tables/6313a48d4cefe4fd_p8.pdf
+insurance_filing_tables/0211a1880172f065_p8.pdf
+dense_tables/dense_table_201.pdf
+dense_tables/dense_table_043.pdf
+dense_tables/dense_table_401.pdf
+dense_tables/dense_table_145.pdf
+dense_tables/dense_table_241.pdf
+text/text_ocr__clearmont.pdf
+text/text_multicolumns__3col_statment.pdf
+text/text_ocr__routier.pdf
+text/text_multicolumns__2col_simple.pdf
+text/text_ocr__tata.pdf
+text/text_multilang__hindi.pdf
+text/text_ocr__skew3.pdf
+text/text_simple__resolution.pdf
+text/text_simple__edited.pdf
+text/text_multicolumns__bulettin.pdf
+text/text_misc__templated.pdf
+text/text_ocr__zaposlitve.pdf
+text/text_simple__boldanditalic.pdf
+text/text_multicolumns__delays.pdf
