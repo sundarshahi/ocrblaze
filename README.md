@@ -5,7 +5,7 @@ it gives **the same lines, boxes and scores as RapidOCR 3.10 in Python**, and th
 approximately. There is no Python, OpenCV, numpy or Pillow at run time.
 
 It comes as:
-- a **library crate** (`Ocr::new(Config)`, `read`, `read_line`);
+- a **library crate** (`Ocr::new(Config)`, `read`, `read_line`, and with the `layout` feature `read_layout`);
 - **`ocrblaze`**, a small HTTP server (`/ocr`, `/line`, `/crop`, `/rotate`, `/health`);
 - a **distroless Docker image** for linux/amd64 and linux/arm64, which runs non-root and needs no network.
 
@@ -53,7 +53,7 @@ is refused.
 | Route | Query | Answer |
 |---|---|---|
 | `GET /health` | | `{"status": "ready"}` (200), or 503 with no token configured |
-| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise) or `orient=auto` (optional), `channel=red` (optional); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"rotate"` with `orient=auto`, `"page", "pages"` for a PDF |
+| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise) or `orient=auto` (optional), `channel=red` (optional), `layout=1` (optional, below); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"rotate"` with `orient=auto`, `"page", "pages"` for a PDF and `"blocks", "tables"` with `layout=1` |
 | `POST /line` | `box=x0,y0,x1,y1` | `{"text", "score", "model"}`: the recogniser alone on that box (padded by a quarter of its height) |
 | `POST /crop` | `box=x0,y0,x1,y1` (repeat `box=` for several), `redact=x0,y0,x1,y1;...` (optional) | one box: a PNG; several: `{"crops": [base64 PNG, ...]}`. Padded by an eighth of the box height, at most 640 px wide; redacted areas black |
 | `POST /rotate` | `rotate=90\|180\|270` | the page turned, as a JPEG (quality 92) |
@@ -61,7 +61,7 @@ is refused.
 The body is the image: `image/jpeg`, `image/png` or `image/webp`, at most 4 MiB and 4.5 megapixels. EXIF orientation
 is applied and the long side is capped at 2000 px. Errors are JSON `{"error": "<code>"}`. For example: 401
 `unauthorized`, 413 `too_large`, 415 `unsupported_type` / `type_mismatch`, 400 `bad_image` / `bad_dimensions` /
-`bad_rotate` / `bad_geometry`, 503 `busy` / `not_configured`. Each request writes one JSON log line to stderr with no page text.
+`bad_rotate` / `bad_geometry` / `bad_layout`, 503 `busy` / `not_configured`. Each request writes one JSON log line to stderr with no page text.
 
 `channel=red` gives the text finder the page's red channel alone: print in yellow or red turns white, black print
 stays. The lines it finds are read from the page as sent. It is for pages whose coloured background print gets found
@@ -78,6 +78,27 @@ with `rotate=`. It needs no other model. On an upright page it reads the four lo
 upright test pages a median 21% more recogniser work, 42% at the 90th percentile; the detector is not run again); a
 turned page is read a second time, upright.
 
+**Layout and tables** (`layout` feature, which the image has; off until `OCRBLAZE_LAYOUT_DIR` names a directory
+with `layout.onnx` and `table.onnx`, see Models below): `/ocr?layout=1` reads the page as `/ocr` does, with the same
+`lines`, and adds
+- `"blocks": [{"type", "box", "score", "lines"}]`: the page's regions in reading position (top, then left). `type` is
+  one of Docling Heron's 17 classes (`text`, `title`, `section_header`, `table`, `picture`, `caption`, `list_item`,
+  `page_header`, `page_footer`, `footnote`, `formula`, `code`, `document_index`, `form`, `key_value_region`,
+  `checkbox_selected`, `checkbox_unselected`), `box` is `[x0, y0, x1, y1]` and `lines` the indexes into `lines` of
+  the lines whose centre it holds. A line goes to the smallest region holding its centre; a line in none is a
+  `text` block of its own with `"score": null`. Each line is in exactly one block.
+- `"tables": [{"box", "rows", "cols", "cells": [{"row", "col", "rowspan", "colspan", "box", "text"}], "html",
+  "markdown"}]`: each `table` region with lines in it, at most `OCRBLAZE_LAYOUT_MAX_TABLES` (the best scored),
+  read by SLANet_plus and filled with the page's lines as rapid-table 3.0.2 does. `html` is the table as
+  rapid-table writes it; `markdown` puts the first row as the header, and a spanned cell's text in its first slot.
+
+It combines with `rotate=`, `channel=red` and a PDF's `page=`, not with `orient=auto` (400 `bad_layout`; turn the page first with `rotate=`). Without the directory it is 503 `not_configured`; any
+`layout=` but a single `layout=1` is 400 `bad_layout`. Every answer without `layout=1` is byte for byte as before.
+The models load on the first `layout=1` request and stay loaded; the page timeout covers the layout too. Cost on
+linux/arm64, 30 ParseBench-2 pages: ~0.5 s more CPU a page at one thread (median; 0.2–0.5 s with no table, up to
+1.1 s with 7), about 6% on top of the OCR, and 71–83 MiB more peak memory (VmHWM, 3 runs), the models included. It is not proven on phone photos,
+receipts or Devanagari tables (Limits).
+
 **PDF pages** (`pdf` feature, which the image has; off until `OCRBLAZE_PDF_MAX_BYTES` is set): `/ocr?page=N` with
 `application/pdf` reads one page, drawn at 300 dpi with its long side capped at `OCRBLAZE_MAX_SIDE`. It is meant for
 scanned pages; a PDF with a text layer is better read as text by the caller. The page is drawn by
@@ -91,8 +112,9 @@ crashed). A PDF without
 `page=` is 415, as on the other routes.
 
 Flags: `--help`, `--version`, `--health` (exit 0 if this machine's server answers 200; the image's HEALTHCHECK),
-`--bench FILE...` (one JSON line per page: size, ms, cgroup memory peak, lines; with `OCRBLAZE_BENCH_CHANNEL=red`
-each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
+`--bench FILE...` (one JSON line per page: size, ms, CPU ms, cgroup and process memory peaks, lines; with
+`OCRBLAZE_BENCH_CHANNEL=red` each page is read as `/ocr?channel=red` reads it, with `OCRBLAZE_BENCH_LAYOUT=1` as
+`/ocr?layout=1`), `--memory-peak` (the container's cgroup peak), `--rss-peak` (the server's own peak, VmHWM).
 
 ### Settings (environment)
 
@@ -119,6 +141,8 @@ each page is read as `/ocr?channel=red` reads it), `--memory-peak`.
 | `OCRBLAZE_MAX_CONNECTIONS` | `16` | open connections; more: 503 `busy` |
 | `OCRBLAZE_QUEUE_WAIT_S` | `15` | longest wait in the queue before 503 `busy` |
 | `OCRBLAZE_PAGE_TIMEOUT_S` | `12` | longest the engine reads one page; past it, 400 `page_too_slow`. Keep it below `OCRBLAZE_QUEUE_WAIT_S`, so a page waiting behind one given up is still read. An A4 page of text takes ~7 s on 2 threads (arm64) |
+| `OCRBLAZE_LAYOUT_DIR` | none (`layout=1`: 503) | directory with `layout.onnx` and `table.onnx`; the server will not start if either is missing |
+| `OCRBLAZE_LAYOUT_MAX_TABLES` | `8` | most tables read on one page; each costs ~0.3–1 s of CPU |
 | `OCRBLAZE_HEADER_TIMEOUT_S` / `OCRBLAZE_BODY_TIMEOUT_S` / `OCRBLAZE_IO_TIMEOUT_S` | `5` / `5` / `10` | slow clients are closed |
 | `ORT_DYLIB_PATH` | | ONNX Runtime library (`load-dynamic` builds; the image sets it) |
 
@@ -143,6 +167,10 @@ let (lines, turn) = ocr.read_upright(&page)?; // turn: Some(0 | 90 | 180 | 270) 
 
 `cargo run --release --example read -- models page.ppm` reads a binary PPM (`convert page.png page.ppm`).
 
+With the `layout` feature, set `Config::layout_dir` and call `ocr.read_layout(&page)?`: the same lines as `read`,
+and a `layout::Layout` with `blocks` and `tables` as the server's `layout=1` answers them (`Ocr::load_layout` loads
+the two models ahead of the first page).
+
 **Models.** The models directory needs the detector cut into 11 pieces (`det_s1`, `det_s2`, `det_t3`, `det_se3`,
 `det_u3`, `det_sex3`, `det_ta`, `det_sea`, `det_tb`, `det_sebw`, `det_tc` `.onnx`) and a recogniser with its character list. Get them either from the release
 assets (each file is checked against `SHA256SUMS`) or by building them yourself:
@@ -155,6 +183,19 @@ docker build --target models --output type=local,dest=models .
 SHA-256, and converts them with paddle2onnx. `build/split_det.py` cuts the detector, and every output is checked
 against a pinned SHA-256 too.
 
+The `layout` feature's two models are not in the image or the release assets; mount them and set
+`OCRBLAZE_LAYOUT_DIR`. Both are Apache-2.0:
+- `layout.onnx` (43 MB, SHA-256 `90a45db2…09cf`): Docling Heron (`docling-project/docling-layout-heron` on Hugging
+  Face, an RT-DETR) exported to ONNX at a 512 × 512 input, then quantised to int8 (static, QDQ, calibrated on 50
+  ParseBench-2 pages, `build/layout_calib.txt`).
+- `table.onnx` (7.4 MB, SHA-256 `86c5eda6…a5e3`): PaddleOCR's SLANet_plus as RapidAI's rapid-table ships
+  it in ONNX, its constants turned into initializers.
+
+`build/layout_models.py OUT_DIR PB2_DIR` builds both, from pinned sources, and checks them against the pinned
+SHA-256s. With the tool versions listed in the script, both rebuild byte for byte (macOS arm64, 2026-12-13);
+`layout.onnx` comes from a float export and a calibration, so other torch or ONNX Runtime versions may give other
+bytes, which `parity/layout` then has to accept.
+
 **Features.**
 
 | Feature | |
@@ -164,6 +205,7 @@ against a pinned SHA-256 too.
 | `decode` | Pillow-exact JPEG/PNG/WebP decoding (`dlopen`s Pillow's libjpeg-turbo/libwebp builds) |
 | `server` | the `ocrblaze` binary (`--no-default-features --features server,load-dynamic`) |
 | `pdf` | PDF pages on `/ocr` (hayro 0.8, Rust 1.92+; the image builds with it) |
+| `layout` | `Ocr::read_layout` and `/ocr?layout=1` (no new crates; the image builds with it) |
 
 **Parity is proven only on ONNX Runtime 1.31.1** (`load-dynamic`, as in the image). `download-binaries` gives
 1.31.0, which is expected to give the same answers but is not proven.
@@ -192,6 +234,18 @@ docker build --target models --output type=local,dest=parity/data-linux/models .
 parity/run.sh            # or: parity/run.sh e2e decode   (DOCKER=, MODELS_DIR=, PAGES=, SEED=)
 ```
 
+**Layout parity** is checked differently, because its reference is a set of Python steps rather than one library:
+`parity/layout/compare.py` sends each page to a running server with `layout=1` and runs the reference on the
+server's own lines: Docling Heron in ONNX Runtime (Pillow's resize, transformers' RT-DETR post-processing),
+the smallest-region rule, and rapid-table 3.0.2 itself on each table crop (OpenCV 4.10). It expects the same
+regions on each page (boxes within 1 px, scores within 1e-3), the same lines in each block and the same tables (HTML
+equal, cells within 1 px). On 254 pages of ParseBench-2 (160 table pages, 54 layout, 40 prose; macOS arm64, ONNX
+Runtime 1.31.1, 2 threads): 6,066 / 6,066 regions (boxes equal, scores within 5e-5), every block equal, and
+296 / 296 tables with the same HTML and cells. ONNX Runtime splits its sums by thread, so the reference must run with the
+server's thread count: with another count, one near-tie cell match in 296 tables flipped. `parity/layout/score.py`
+scores the answers with ParseBench's own metrics: table_next 0.424 on the table pages, layout grounding 0.858 on the
+layout pages, and a table on 2 of the 40 prose pages, the same as the reference's own answers (0.424, 0.858, 2/40).
+
 The server's HTTP behaviour (bytes on the wire, limits, timeouts, log lines) was first ported from a Python
 service and compared with it byte for byte. That service is not public. `parity/server/contract.py` part 2 runs
 that comparison only when `OCRBLAZE_REF_SERVER` points at it, and otherwise prints SKIP. Parts 1 and 3 always
@@ -202,8 +256,10 @@ non-root, 1 GiB) in three ways: with no network at all, on a published port with
 out, and with no token (fail closed). It also fails if any recognised text reaches the log, or if the memory peak
 passes 300 MiB (500 MiB on x86_64, which runs the whole detector). With PDFs switched on it reads JPEG and fax (G4)
 scans inside PDFs (same lines as the same page sent as a picture), and checks that an image bomb and a self-drawing
-form are refused within 25 s and the server still reads afterwards. CI runs it on every pull request and every push
-to main.
+form are refused within 25 s and the server still reads afterwards. With `LAYOUT_DIR` set to the two layout models,
+run 4 checks `/ocr?layout=1` (its refusals, a generated price list read as a 5 × 4 table, rotated, red-channel and
+PDF pages) and fails if layout adds more than 100 MiB to the server's peak (VmHWM) or the container's. CI runs it on
+every pull request and every push to main (without run 4: the models are not in the repository).
 
 ## Limits
 
@@ -228,6 +284,10 @@ to main.
 - **Decode:** the server decodes exactly as Pillow 13.0.0 does, by loading the libjpeg-turbo/libwebp builds that
   Pillow's wheel bundles (`OCRBLAZE_IMAGE_LIBS`). Other builds of those libraries may differ in the last bit.
 - **Text direction:** the angle classifier is off (as in the reference). Upright pages, or use `?rotate=`.
+- **Layout and tables** are proven equal to their Python reference, not good on every page. They were measured on
+  ParseBench-2's born-digital PDF pages, drawn at 144 dpi. Not tested: real-world pages, i.e. phone photos,
+  receipts, price lists, Devanagari tables. SLANet_plus reads one table crop at 488 px, so a very large table loses
+  detail; tables past `OCRBLAZE_LAYOUT_MAX_TABLES` are not read (their region is still a block).
 - **PDF pages** are drawn by hayro, not by the reference's pipeline, so parity covers what happens after the page
   is pixels. On 90 real scanned pages (UNLV) sent as a PDF and as a PNG, the reading was equally good (1.6% of
   characters wrong both ways). One page per request; the sandbox is Linux-only in full (elsewhere: limits only, no

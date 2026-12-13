@@ -26,6 +26,9 @@ server = ["decode", "dep:libc"]
 # PDF pages on /ocr (?page=N), turned into pixels by hayro in a locked-down child process. Needs Rust 1.92
 # (hayro's own minimum); without it ocrblaze still builds on 1.85.
 pdf = ["server", "dep:hayro"]
+# Page layout and tables (Ocr::read_layout, /ocr?layout=1): Docling Heron and SLANet_plus, loaded from
+# OCRBLAZE_LAYOUT_DIR / Config::layout_dir on first use.
+layout = []
 
 [dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"] }

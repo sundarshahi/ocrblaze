@@ -35,8 +35,8 @@ jobs:
               cargo fmt --check
               cargo clippy --locked --all-targets --features decode -- -D warnings
               cargo clippy --locked --all-targets --no-default-features --features server,load-dynamic -- -D warnings
-              cargo clippy --locked --all-targets --no-default-features --features server,load-dynamic,pdf -- -D warnings
-              cargo test --locked --lib --no-default-features --features decode,load-dynamic,pdf'
+              cargo clippy --locked --all-targets --no-default-features --features server,load-dynamic,pdf,layout -- -D warnings
+              cargo test --locked --lib --no-default-features --features decode,load-dynamic,pdf,layout'
 
   deny:
     runs-on: ubuntu-24.04

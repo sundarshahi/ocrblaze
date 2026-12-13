@@ -36,7 +36,8 @@ Pillow 13.0.0 (MIT-CMU / HPND)
   Copyright (c) 1997-2011 Secret Labs AB, (c) 1995-2011 Fredrik Lundh and contributors, (c) 2010 Jeffrey A. Clark
   and contributors. https://python-pillow.org
   src/decode.rs and src/decode_c/shim.c reproduce Pillow's JPEG, PNG and WebP decoding, exif_transpose and RGB
-  conversion. At run time the server loads the libjpeg-turbo and libwebp libraries the Pillow wheel ships.
+  conversion, and src/layout.rs its bilinear resize (Resample.c). At run time the server loads the libjpeg-turbo
+  and libwebp libraries the Pillow wheel ships.
 
 libjpeg-turbo (IJG licence and BSD 3-Clause) and the Independent JPEG Group's software
   This software is based in part on the work of the Independent JPEG Group.
@@ -52,6 +53,16 @@ hayro 0.8 (Apache License 2.0 or MIT) and its dependencies
   Copyright (c) Laurenz Stampfl. https://github.com/LaurenzV/hayro
   Compiled into the server with the `pdf` feature to draw PDF pages. Its dependencies are under Apache-2.0, MIT,
   BSD 3-Clause, Zlib or Unicode-3.0 licences (Cargo.lock lists them).
+
+Docling Heron layout model (Apache License 2.0)
+  Copyright (c) IBM and the Docling project. https://github.com/docling-project/docling
+  The `layout` feature's layout.onnx is docling-project/docling-layout-heron, exported to ONNX at 512 x 512 and
+  quantised to int8 (build/layout_models.py). src/layout.rs reproduces transformers' RT-DETR post-processing.
+
+SLANet_plus (PaddleOCR, Apache License 2.0) and rapid-table 3.0.2 (RapidAI, Apache License 2.0)
+  https://github.com/PaddlePaddle/PaddleOCR, https://github.com/RapidAI/RapidTable
+  The `layout` feature's table.onnx is RapidAI's ONNX conversion of SLANet_plus (build/layout_models.py).
+  src/layout.rs reproduces rapid-table 3.0.2's table pre-processing, label decoding, TableMatch and logic points.
 
 ONNX Runtime (MIT)
   Copyright (c) Microsoft Corporation. https://github.com/microsoft/onnxruntime

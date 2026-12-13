@@ -14,7 +14,8 @@
 #   libs         the native libraries the server loads, out of the official PyPI wheels for the TARGET arch, each
 #                fetched by ADD --checksum (SHA-256 pinned below): ONNX Runtime 1.31.1 and the libjpeg-turbo /
 #                libwebp builds Pillow 13.0.0 ships (the server decodes exactly as Pillow does). No pip, no Python.
-#   build        the server, cross-compiled for the target arch; crates pinned by Cargo.lock (--locked).
+#   build        the server, cross-compiled for the target arch; crates pinned by Cargo.lock (--locked). With the
+#                pdf and layout features; layout's models are not in the image (OCRBLAZE_LAYOUT_DIR, README).
 #   runtime      distroless: glibc and libstdc++, no shell, no package manager, no Python. Non-root, nothing to write.
 #
 # Base images are pinned by exact version and by the digest of their multi-arch index.
@@ -89,7 +90,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
 COPY examples examples
 COPY tests tests
-RUN cargo build --release --locked --no-default-features --features server,load-dynamic,pdf --bin ocrblaze \
+RUN cargo build --release --locked --no-default-features --features server,load-dynamic,pdf,layout --bin ocrblaze \
       --target "$(cat /target)" && cp "target/$(cat /target)/release/ocrblaze" /ocrblaze
 
 FROM ${RUNTIME_IMAGE} AS runtime

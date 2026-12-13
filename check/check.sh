@@ -10,15 +10,19 @@
 #   2. bridge network, port published on 127.0.0.1 only: check.py runs through the published port, then the
 #      container's socket table is checked for any connection that is not to the service port.
 #   3. --network none, no token configured: fail closed (health not ready, every /ocr, /rotate and /crop refused).
+#   4. only with LAYOUT_DIR (layout.onnx + table.onnx, README "Layout and tables"): the contract with the layout models
+#      mounted (/ocr?layout=1 on a generated table), then the memory layout=1 adds: the same pages through two fresh
+#      servers, as /ocr and as /ocr?layout=1; fails if the second's peak (VmHWM, and the cgroup's) is more than
+#      LAYOUT_MAX_ADDED_MIB (100) over the first's.
 # check.py covers /crop and /line beside /ocr in each run.
 # Each run also fails if the container log holds any recognised text from the specimen.
 #
 #   docker build -t ocrblaze:local . && docker build --target check -t ocrblaze-check:local . && check/check.sh
-#   (IMAGE=..., CHECK_IMAGE=..., PORT=... default 18869, DOCKER=<docker-compatible CLI>, RUNS="1 2 3")
+#   (IMAGE=..., CHECK_IMAGE=..., PORT=... default 18869, DOCKER=<docker-compatible CLI>, RUNS="1 2 3 4", LAYOUT_DIR=...)
 set -euo pipefail
 cd "$(dirname "$0")"
 DOCKER=${DOCKER:-docker}
-RUNS=" ${RUNS:-1 2 3} "
+RUNS=" ${RUNS:-1 2 3 4} "
 IMAGE=${IMAGE:-ocrblaze:local}
 CHECK_IMAGE=${CHECK_IMAGE:-ocrblaze-check:local}
 PORT=${PORT:-18869}   # not 8868, which a local server may hold
@@ -103,6 +107,41 @@ echo "== 3. no token configured: fail closed"
 "$DOCKER" run -d --name "$NAME" "${HARDEN[@]}" --network none "$IMAGE" >/dev/null
 wait_up 503
 beside python -I -B /check/check.py http://127.0.0.1:8868 --no-token
+fi
+
+if [[ $RUNS == *" 4 "* ]]; then
+if [ -z "${LAYOUT_DIR:-}" ]; then
+  echo "== 4. skipped: no LAYOUT_DIR (the layout models)"
+else
+echo "== 4. layout models mounted: contract, then the memory /ocr?layout=1 adds"
+LAYOUT=(-v "$(cd "$LAYOUT_DIR" && pwd):/opt/ocrblaze/layout:ro" -e OCRBLAZE_LAYOUT_DIR=/opt/ocrblaze/layout)
+"$DOCKER" run -d --name "$NAME" "${HARDEN[@]}" --network none -e OCRBLAZE_SERVICE_TOKEN "${LAYOUT[@]}" \
+  -e OCRBLAZE_PDF_MAX_BYTES=4194304 "$IMAGE" >/dev/null
+wait_up 200
+beside env OCRBLAZE_CHECK_INSIDE=1 OCRBLAZE_CHECK_PDF=1 OCRBLAZE_CHECK_LAYOUT=1 python -I -B /check/check.py http://127.0.0.1:8868
+no_text_in_log
+"$DOCKER" rm -f "$NAME" >/dev/null
+peaks=()
+for query in "" "layout=1"; do
+  "$DOCKER" run -d --name "$NAME" "${HARDEN[@]}" --network none -e OCRBLAZE_SERVICE_TOKEN "${LAYOUT[@]}" "$IMAGE" >/dev/null
+  wait_up 200
+  beside python -I -B /check/check.py http://127.0.0.1:8868 --read "$query"
+  rss=$(( $("$DOCKER" exec "$NAME" /opt/ocrblaze/ocrblaze --rss-peak) / 1048576 ))
+  cg=$(( $("$DOCKER" exec "$NAME" /opt/ocrblaze/ocrblaze --memory-peak) / 1048576 ))
+  echo "     /ocr?$query: peak resident (VmHWM) $rss MiB, cgroup peak $cg MiB"
+  peaks+=("$rss" "$cg")
+  "$DOCKER" rm -f "$NAME" >/dev/null
+done
+max=${LAYOUT_MAX_ADDED_MIB:-100}
+for k in 0 1; do
+  what=$([ $k = 0 ] && echo "peak resident (VmHWM)" || echo "cgroup peak")
+  added=$(( peaks[k + 2] - peaks[k] ))
+  if [ "$added" -gt "$max" ]; then
+    echo "FAIL layout=1 adds $added MiB to the $what, over $max"; exit 1
+  fi
+  echo "ok   layout=1 adds $added MiB to the $what, at most $max"
+done
+fi
 fi
 
 echo "== passed: runs$RUNS"

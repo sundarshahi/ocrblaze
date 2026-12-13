@@ -70,6 +70,8 @@ pub mod decode;
 )]
 #[doc(hidden)]
 pub mod engine;
+#[cfg(feature = "layout")]
+pub mod layout;
 #[allow(
     clippy::precedence,
     clippy::nonminimal_bool,
@@ -130,6 +132,13 @@ pub struct Config {
     /// 0 = the detector sees the page at full resolution (RapidOCR `limit_type: min`, 64); else the long side is
     /// capped at this many pixels (`limit_type: max`), which is faster but can lose small text.
     pub det_max_side: usize,
+    /// Directory with `layout.onnx` (Docling Heron) and `table.onnx` (SLANet_plus), for [`Ocr::read_layout`]. They
+    /// are loaded on its first call, then kept.
+    #[cfg(feature = "layout")]
+    pub layout_dir: Option<PathBuf>,
+    /// The most tables [`Ocr::read_layout`] reads on one page (the best scored first).
+    #[cfg(feature = "layout")]
+    pub max_tables: usize,
 }
 
 impl Config {
@@ -140,6 +149,10 @@ impl Config {
             threads: 2,
             tile: if cfg!(target_arch = "x86_64") { 0 } else { 384 },
             det_max_side: 0,
+            #[cfg(feature = "layout")]
+            layout_dir: None,
+            #[cfg(feature = "layout")]
+            max_tables: 8,
         }
     }
 }
@@ -214,6 +227,12 @@ impl From<std::io::Error> for Error {
 /// The models, loaded once. Reads one page at a time (`&mut self`); for parallel pages make one `Ocr` per thread.
 pub struct Ocr {
     engine: engine::Engine,
+    #[cfg(feature = "layout")]
+    layout: Option<layout::Models>,
+    #[cfg(feature = "layout")]
+    env: ort::environment::Environment,
+    #[cfg(feature = "layout")]
+    config: Config,
 }
 
 /// RapidOCR's session options plus the memory settings: all graph optimisations, CPU arena off, memory pattern off.
@@ -233,7 +252,7 @@ impl Ocr {
             .with_intra_threads(config.threads.max(1))
             .and_then(|p| p.with_inter_threads(1))?;
         let env = ort::init().with_telemetry(false).with_global_thread_pool(pool).build()?;
-        let dir = &config.models_dir;
+        let dir = &config.models_dir.clone();
         let open = |f: &str| session(&env, &dir.join(f));
         let keys = std::fs::read_to_string(dir.join(format!("{}.keys.txt", config.recognizer)))?;
         // CTCLabelDecode: "blank", the keys file's lines (\r and \n stripped), then " "
@@ -252,7 +271,15 @@ impl Ocr {
         warm.d[(20 * 256 + 40) * 3..(44 * 256 + 40) * 3].fill(0);
         engine.read(&warm, false)?;
         engine.line(&warm)?;
-        Ok(Ocr { engine })
+        Ok(Ocr {
+            engine,
+            #[cfg(feature = "layout")]
+            layout: None,
+            #[cfg(feature = "layout")]
+            env,
+            #[cfg(feature = "layout")]
+            config,
+        })
     }
 
     /// Every text line on the page: its text, its box in the page's pixels (four corners, clockwise from top left,
@@ -285,6 +312,45 @@ impl Ocr {
         until: std::time::Instant,
     ) -> ort::Result<Option<(Vec<Line>, Option<u16>)>> {
         self.engine.read_upright(page, red, Some(until), orient)
+    }
+
+    /// The lines as [`Ocr::read`] gives them, and the page's layout: its blocks (layout regions and the lines in
+    /// each) and its tables (cells with their text, HTML, Markdown). The layout models (`Config::layout_dir`) are
+    /// loaded on the first call.
+    #[cfg(feature = "layout")]
+    pub fn read_layout(&mut self, page: &Image) -> Result<(Vec<Line>, layout::Layout), Error> {
+        let page = checked(page)?.to_bgr();
+        Ok(self.read_layout_bgr(&page, false, None)?.unwrap_or_default())
+    }
+
+    /// [`Ocr::read_layout`] on a BGR [`Img`]; given up past `until`: `None`.
+    #[cfg(feature = "layout")]
+    #[doc(hidden)]
+    pub fn read_layout_bgr(
+        &mut self,
+        page: &Img,
+        red: bool,
+        until: Option<std::time::Instant>,
+    ) -> Result<Option<(Vec<Line>, layout::Layout)>, Error> {
+        self.load_layout()?;
+        let Some(lines) = self.engine.read_until(page, red, until)? else { return Ok(None) };
+        let models = self.layout.as_mut().expect("loaded above");
+        Ok(models.read(page, &lines, self.config.max_tables, until)?.map(|l| (lines, l)))
+    }
+
+    /// Loads the layout models now, unless they are loaded (else the first [`Ocr::read_layout`] does).
+    #[cfg(feature = "layout")]
+    pub fn load_layout(&mut self) -> Result<(), Error> {
+        if self.layout.is_none() {
+            let Some(dir) = &self.config.layout_dir else {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no layout models (Config::layout_dir)",
+                )));
+            };
+            self.layout = Some(layout::Models::load(|p| session(&self.env, p), dir)?);
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
