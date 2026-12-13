@@ -122,13 +122,16 @@ impl Backend for Mock {
     fn dims(&self, p: &Page) -> (usize, usize) {
         (p.w, p.h)
     }
-    fn read(&self, p: &Page, _red: bool, _until: Instant) -> Result<Vec<Line>, OcrError> {
+    fn read(&self, p: &Page, _red: bool, orient: bool, _until: Instant) -> Result<(Vec<Line>, Option<u16>), OcrError> {
         thread::sleep(Duration::from_millis(self.read_ms));
         assert!((p.w, p.h) != (16, 16), "mock engine bug");
-        if (p.w, p.h, p.turns) != (900, 1300, 0) {
-            return Ok(vec![line(0, "mock")]);
+        // orient: the recorded turns undone, as the engine finds them (k 1, turned anticlockwise, is put right by 90)
+        let (turns, turn) = if orient { (0, Some([0, 90, 180, 270][p.turns as usize])) } else { (p.turns, None) };
+        let (w, h) = if turns != p.turns && p.turns % 2 == 1 { (p.h, p.w) } else { (p.w, p.h) };
+        if (w, h, turns) != (900, 1300, 0) {
+            return Ok((vec![line(0, "mock")], turn));
         }
-        Ok(SPECIMEN.iter().enumerate().map(|(i, t)| line(i, t)).collect())
+        Ok((SPECIMEN.iter().enumerate().map(|(i, t)| line(i, t)).collect(), turn))
     }
     fn line(&self, p: &Page, r: [u32; 4]) -> Result<(String, f64), OcrError> {
         thread::sleep(Duration::from_millis(self.read_ms / 4));
@@ -136,7 +139,7 @@ impl Backend for Mock {
             let (cx, cy) = ((l.bx[0][0] + l.bx[2][0]) / 2.0, (l.bx[0][1] + l.bx[2][1]) / 2.0);
             (r[0] as f64..r[2] as f64).contains(&cx) && (r[1] as f64..r[3] as f64).contains(&cy)
         };
-        let found = self.read(p, false, Instant::now() + Duration::from_secs(60))?.into_iter().find(inside);
+        let found = self.read(p, false, false, Instant::now() + Duration::from_secs(60))?.0.into_iter().find(inside);
         Ok(found.map_or((String::new(), 0.0), |l| (l.text, l.score)))
     }
     fn rotated_jpeg(&self, p: &Page) -> Result<Vec<u8>, OcrError> {

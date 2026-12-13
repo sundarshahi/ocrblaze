@@ -262,16 +262,29 @@ impl Ocr {
         Ok(self.engine.read(&checked(page)?.to_bgr(), false)?)
     }
 
+    /// [`Ocr::read`] after putting the page upright: (the lines of the upright page, Some(the clockwise turn, 0, 90,
+    /// 180 or 270, that made it upright) or None when that could not be told and the page was read as it is).
+    pub fn read_upright(&mut self, page: &Image) -> Result<(Vec<Line>, Option<u16>), Error> {
+        let read = self.engine.read_upright(&checked(page)?.to_bgr(), false, None, true)?;
+        Ok(read.unwrap_or_default())
+    }
+
     /// The recogniser alone on an image that holds one line of text: (text, confidence rounded to 0.0001).
     pub fn read_line(&mut self, line: &Image) -> Result<(String, f64), Error> {
         Ok(self.engine.line(&checked(line)?.to_bgr())?)
     }
 
-    /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy; `red` as `/ocr?channel=red`.
+    /// [`Ocr::read`] on a BGR [`Img`] (the server's decoded pages), without a copy; `red` as `/ocr?channel=red`,
+    /// `orient` as [`Ocr::read_upright`]. Given up past `until`: `None`.
     #[doc(hidden)]
-    /// Given up past `until`: `None`.
-    pub fn read_bgr(&mut self, page: &Img, red: bool, until: std::time::Instant) -> ort::Result<Option<Vec<Line>>> {
-        self.engine.read_until(page, red, Some(until))
+    pub fn read_bgr(
+        &mut self,
+        page: &Img,
+        red: bool,
+        orient: bool,
+        until: std::time::Instant,
+    ) -> ort::Result<Option<(Vec<Line>, Option<u16>)>> {
+        self.engine.read_upright(page, red, Some(until), orient)
     }
 
     #[doc(hidden)]

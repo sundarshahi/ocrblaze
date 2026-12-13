@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `/ocr?orient=auto` reads a page that was sent turned, with no other model, and answers with `"rotate"`: the
+  clockwise turn it applied (0, 90, 180 or 270, what `/rotate` takes), or `null` when it is not sure and read the page
+  as sent. Mostly-tall lines mean a quarter turn; the four longest lines read turned 180° then say whether it is
+  also upside down. The orientation classifiers we tried (Apache-2.0, run locally) were right on 28–62% of Devanagari
+  pages; this was right on 264 of 264 (printed and handwritten Nepali and English, each sent at 0/90/180/270). An
+  upright page answers exactly as plain `/ocr` (66 of 66 identical), from the same detector pass, at a median 21%
+  more recogniser work. It cannot be combined with `rotate=`, and a repeated `orient=auto` is refused (400
+  `bad_rotate`). `Ocr::read_upright` is the same in the library.
+
 ## 0.5.3 (2026-12-12)
 
 - One page can no longer keep every other caller waiting. The engine gives a page up `OCRBLAZE_PAGE_TIMEOUT_S`
