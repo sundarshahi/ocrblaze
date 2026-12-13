@@ -79,28 +79,6 @@ fn fatal(why: &str) -> ! {
     std::process::exit(1)
 }
 
-/// numpy.rot90(img, k): k = 1 a quarter turn anticlockwise, -1 clockwise, 2 a half turn.
-fn rot90(s: Img, k: i32) -> Img {
-    let k = k.rem_euclid(4);
-    if k == 0 {
-        return s;
-    }
-    let (w, h) = if k == 2 { (s.w, s.h) } else { (s.h, s.w) };
-    let mut d = vec![0u8; s.d.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (sx, sy) = match k {
-                1 => (s.w - 1 - y, x),
-                2 => (s.w - 1 - x, s.h - 1 - y),
-                _ => (y, s.h - 1 - x),
-            };
-            let (o, i) = ((y * w + x) * s.c, (sy * s.w + sx) * s.c);
-            d[o..o + s.c].copy_from_slice(&s.d[i..i + s.c]);
-        }
-    }
-    Img { w, h, c: s.c, d }
-}
-
 fn cut(p: &Img, [x0, y0, x1, y1]: [u32; 4]) -> Img {
     let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
     let mut out = Img::new(x1 - x0, y1 - y0, p.c);
@@ -117,18 +95,18 @@ impl Backend for Server {
     fn decode(&self, body: &[u8], ctype: &str, quarter: i32) -> Result<Img, OcrError> {
         let img = decode::decode_fit(body, ctype, self.max_pixels, self.max_side, self.max_decode)
             .map_err(|(s, c)| OcrError::new(s, c))?;
-        Ok(rot90(img, quarter))
+        Ok(cvimg::turn(img, quarter))
     }
 
     fn dims(&self, p: &Img) -> (usize, usize) {
         (p.w, p.h)
     }
 
-    fn read(&self, p: &Img, red: bool, until: Instant) -> Result<Vec<Line>, OcrError> {
-        let lines = self.ocr().read_bgr(p, red, until).map_err(|_| INTERNAL);
+    fn read(&self, p: &Img, red: bool, orient: bool, until: Instant) -> Result<(Vec<Line>, Option<u16>), OcrError> {
+        let read = self.ocr().read_bgr(p, red, orient, until).map_err(|_| INTERNAL);
         trim();
-        let lines = lines?.ok_or(OcrError::new(400, "page_too_slow"))?;
-        Ok(lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect())
+        let (lines, turn) = read?.ok_or(OcrError::new(400, "page_too_slow"))?;
+        Ok((lines.into_iter().map(|l| Line { text: l.text, bx: l.bbox, score: l.score }).collect(), turn))
     }
 
     fn line(&self, p: &Img, rect: [u32; 4]) -> Result<(String, f64), OcrError> {
@@ -168,7 +146,7 @@ impl Backend for Server {
     fn decode_pdf(&self, body: &[u8], page: usize, quarter: i32) -> Result<(Img, usize), OcrError> {
         let (img, pages) = sandbox::render(body, page, self.max_side, &self.pdf)?;
         trim();
-        Ok((rot90(img, quarter), pages))
+        Ok((cvimg::turn(img, quarter), pages))
     }
 }
 
@@ -246,8 +224,8 @@ fn bench(files: &[String]) {
         let page = page.unwrap_or_else(|e| fatal(&format!("{f}: {}", e.code)));
         let decode_ms = t.elapsed().as_millis();
         let t = std::time::Instant::now();
-        let lines = srv
-            .read(&page, red, Instant::now() + Duration::from_secs(3600))
+        let (lines, _) = srv
+            .read(&page, red, false, Instant::now() + Duration::from_secs(3600))
             .unwrap_or_else(|_| fatal(&format!("{f}: read failed")));
         let ms = t.elapsed().as_millis();
         let texts: Vec<String> = lines.iter().map(|l| js(&l.text, false)).collect();

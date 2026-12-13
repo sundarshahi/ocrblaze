@@ -86,6 +86,20 @@ impl Engine {
     /// group of lines the recogniser reads (at most a few hundred milliseconds apart), so a page of a thousand lines
     /// ends near `until` rather than after them all.
     pub fn read_until(&mut self, page: &Img, red: bool, until: Option<Instant>) -> ort::Result<Option<Vec<Line>>> {
+        Ok(self.read_upright(page, red, until, false)?.map(|(lines, _)| lines))
+    }
+
+    /// [`Engine::read_until`]; with `orient`, the page is first put upright. Some(the clockwise turn, 0/90/180/270, that
+    /// made it upright) when [`Engine::flip_gain`] is sure; the lines and boxes are then the upright page's. None when it
+    /// is not sure (or `orient` is off): the page is read as it is. An upright page is read exactly as without
+    /// `orient`, from the same detector pass; a turned one is turned and read again in full.
+    pub fn read_upright(
+        &mut self,
+        page: &Img,
+        red: bool,
+        until: Option<Instant>,
+        orient: bool,
+    ) -> ort::Result<Option<(Vec<Line>, Option<u16>)>> {
         let (img, ratio_h, ratio_w) = bounds(page);
         let (img, top) = pad(img);
         let boxes = if red {
@@ -95,28 +109,88 @@ impl Engine {
         } else {
             self.detect(&img)?
         };
+        let picked = if orient { orient_lines(&boxes) } else { None };
+        let mut turn = None;
+        if let Some((true, picked)) = &picked {
+            // a quarter turn: decide before reading, since a turned page is read again
+            let Some(d) = self.flip_gain(&img, &boxes, picked, None, until)? else { return Ok(None) };
+            turn = upright_from(true, d);
+            if turn.is_some() {
+                drop(img);
+                return self.read_turned(page, red, until, turn);
+            }
+        }
         if boxes.is_empty() {
-            return Ok(Some(vec![]));
+            return Ok(Some((vec![], turn)));
         }
         let crops: Vec<Img> = boxes.iter().map(|b| cvimg::get_rotate_crop_image(&img, *b)).collect();
         let Some(texts) = self.recognise(&crops, until)? else { return Ok(None) };
         drop(crops);
+        if let Some((false, picked)) = &picked {
+            // most pages: the lines as read come from this read, so only their 180° copies are read again
+            let Some(d) = self.flip_gain(&img, &boxes, picked, Some(&texts), until)? else { return Ok(None) };
+            turn = upright_from(false, d);
+            if turn == Some(180) {
+                drop(img);
+                return self.read_turned(page, red, until, turn);
+            }
+        }
         let (ow, oh) = (page.w as f32, page.h as f32);
-        Ok(Some(
-            boxes
-                .iter()
-                .zip(texts)
-                .filter(|(_, (t, _))| !t.chars().all(py::isspace))
-                .map(|(b, (text, score))| {
-                    // map_boxes_to_original, in float32 like the numpy array: padding off, then the preprocess ratio
-                    let bx = b.map(|[x, y]| {
-                        let (x, y) = (x * ratio_w as f32, (y - top as f32) * ratio_h as f32);
-                        [py::round(x.clamp(0.0, ow) as f64, 1), py::round(y.clamp(0.0, oh) as f64, 1)]
-                    });
-                    Line { text, bbox: bx, score: py::round(score, 4) }
-                })
-                .collect(),
-        ))
+        let lines = boxes
+            .iter()
+            .zip(texts)
+            .filter(|(_, (t, _))| !t.chars().all(py::isspace))
+            .map(|(b, (text, score))| {
+                // map_boxes_to_original, in float32 like the numpy array: padding off, then the preprocess ratio
+                let bx = b.map(|[x, y]| {
+                    let (x, y) = (x * ratio_w as f32, (y - top as f32) * ratio_h as f32);
+                    [py::round(x.clamp(0.0, ow) as f64, 1), py::round(y.clamp(0.0, oh) as f64, 1)]
+                });
+                Line { text, bbox: bx, score: py::round(score, 4) }
+            })
+            .collect();
+        Ok(Some((lines, turn)))
+    }
+
+    /// The page turned clockwise by `turn` and read, with that turn.
+    fn read_turned(
+        &mut self,
+        page: &Img,
+        red: bool,
+        until: Option<Instant>,
+        turn: Option<u16>,
+    ) -> ort::Result<Option<(Vec<Line>, Option<u16>)>> {
+        // numpy.rot90's k for a clockwise turn, as /ocr?rotate= takes it
+        let up = cvimg::turn(page.clone(), [0, -1, 2, 1][usize::from(turn.unwrap_or(0) / 90)]);
+        Ok(self.read_until(&up, red, until)?.map(|lines| (lines, turn)))
+    }
+
+    /// How much better the picked lines read turned 180° than as cut: their length-weighted mean gain in score, None
+    /// past `until`. Mostly-tall lines mean a quarter turn (the crop turns tall lines anticlockwise, as RapidOCR does),
+    /// and the gain says whether the page is also upside down. `read`: the page's lines already read, in box order, so
+    /// only the turned copies are read. No orientation model: the ready ones misread Devanagari (12-13 measurement:
+    /// 28-62% right), this was right on 264 of 264 pages.
+    fn flip_gain(
+        &mut self,
+        img: &Img,
+        boxes: &[[[f32; 2]; 4]],
+        picked: &[(usize, f64)],
+        read: Option<&[(String, f64)]>,
+        until: Option<Instant>,
+    ) -> ort::Result<Option<f64>> {
+        let cut: Vec<Img> = picked.iter().map(|&(i, _)| cvimg::get_rotate_crop_image(img, boxes[i])).collect();
+        let mut crops: Vec<Img> = cut.iter().map(|c| cvimg::turn(c.clone(), 2)).collect();
+        if read.is_none() {
+            crops.extend(cut);
+        }
+        let Some(got) = self.recognise(&crops, until)? else { return Ok(None) };
+        let (mut num, mut den) = (0.0, 0.0);
+        for (k, &(i, len)) in picked.iter().enumerate() {
+            let as_cut = read.map_or_else(|| got[picked.len() + k].1, |r| r[i].1);
+            num += len * (got[k].1 - as_cut);
+            den += len;
+        }
+        Ok(Some(num / den))
     }
 
     /// The recogniser alone on one crop (the Python reference's /line): (text, score rounded to 0.0001).
@@ -206,5 +280,102 @@ impl Engine {
             }
         }
         Ok(Some(out))
+    }
+}
+
+/// A line counts for orientation when its long side is at least this many times its short side.
+const CLEAR: f32 = 1.5;
+/// Lines read twice (as cut and turned 180°) to tell upright from upside down: the longest clear ones.
+const ORIENT_LINES: usize = 4;
+/// Length-weighted mean score gain from turning those lines 180° needed to call the page upside down, or loss to call
+/// it upright; in between the answer is "unsure". The smallest gain seen on 264 test pages was 0.107.
+const ORIENT_MARGIN: f64 = 0.05;
+
+/// The lines to read twice for [`Engine::flip_gain`]: (whether the page is a quarter turn, [(box index, long
+/// side)] longest first). None with no clear line. A quarter turn when the long sides of tall clear lines outweigh
+/// those of wide ones.
+fn orient_lines(boxes: &[[[f32; 2]; 4]]) -> Option<(bool, Vec<(usize, f64)>)> {
+    let dist = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+    let clear: Vec<(usize, bool, f32)> = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            // the crop's own width and height (get_rotate_crop_image)
+            let w = dist(p[0], p[1]).max(dist(p[2], p[3]));
+            let h = dist(p[0], p[3]).max(dist(p[1], p[2]));
+            (w.max(h) >= CLEAR * w.min(h) && w.min(h) > 0.0).then_some((i, h > w, w.max(h)))
+        })
+        .collect();
+    if clear.is_empty() {
+        return None;
+    }
+    let tall: f32 = clear.iter().filter(|c| c.1).map(|c| c.2).sum();
+    let wide: f32 = clear.iter().filter(|c| !c.1).map(|c| c.2).sum();
+    let quarter = tall > wide;
+    let mut group: Vec<(usize, f64)> =
+        clear.into_iter().filter(|c| c.1 == quarter).map(|(i, _, len)| (i, f64::from(len))).collect();
+    group.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    group.truncate(ORIENT_LINES);
+    Some((quarter, group))
+}
+
+/// The clockwise turn that puts the page upright, from whether it is a quarter turn and the score gain `d` of reading
+/// its lines turned 180°. A quarter-turned page's tall lines are cut turned anticlockwise, which is upright when the
+/// page was turned clockwise (put right by 270°). None when `d` is too small to tell.
+fn upright_from(quarter: bool, d: f64) -> Option<u16> {
+    let flipped = if d > ORIENT_MARGIN {
+        true
+    } else if d < -ORIENT_MARGIN {
+        false
+    } else {
+        return None;
+    };
+    Some(match (quarter, flipped) {
+        (false, false) => 0,
+        (false, true) => 180,
+        (true, false) => 270,
+        (true, true) => 90,
+    })
+}
+
+#[cfg(test)]
+mod orient_tests {
+    use super::*;
+
+    fn bx(x: f32, y: f32, w: f32, h: f32) -> [[f32; 2]; 4] {
+        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+    }
+
+    #[test]
+    fn wide_lines_are_not_a_quarter_turn_and_the_longest_are_read() {
+        let boxes = [bx(0., 0., 300., 30.), bx(0., 40., 40., 30.), bx(0., 80., 500., 30.), bx(0., 120., 30., 200.)];
+        let (quarter, picked) = orient_lines(&boxes).unwrap();
+        assert!(!quarter);
+        assert_eq!(picked.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 0]); // the 40x30 box is not clear; tall left out
+    }
+
+    #[test]
+    fn mostly_tall_lines_are_a_quarter_turn() {
+        let boxes = [bx(0., 0., 30., 400.), bx(40., 0., 30., 300.), bx(0., 500., 200., 30.)];
+        let (quarter, picked) = orient_lines(&boxes).unwrap();
+        assert!(quarter);
+        assert_eq!(picked.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn at_most_four_lines_and_none_without_a_clear_one() {
+        let boxes: Vec<_> = (0..9).map(|i| bx(0., 40. * i as f32, 100. + i as f32, 30.)).collect();
+        assert_eq!(orient_lines(&boxes).unwrap().1.iter().map(|p| p.0).collect::<Vec<_>>(), [8, 7, 6, 5]);
+        assert!(orient_lines(&[bx(0., 0., 40., 30.), bx(0., 0., 0., 0.)]).is_none());
+    }
+
+    #[test]
+    fn the_turn_follows_the_flip_and_the_quarter() {
+        assert_eq!(upright_from(false, -0.3), Some(0));
+        assert_eq!(upright_from(false, 0.3), Some(180));
+        assert_eq!(upright_from(true, -0.3), Some(270));
+        assert_eq!(upright_from(true, 0.3), Some(90));
+        assert_eq!(upright_from(false, 0.04), None);
+        assert_eq!(upright_from(true, -0.05), None);
     }
 }

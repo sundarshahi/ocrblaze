@@ -53,7 +53,7 @@ is refused.
 | Route | Query | Answer |
 |---|---|---|
 | `GET /health` | | `{"status": "ready"}` (200), or 503 with no token configured |
-| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise), `channel=red` (optional); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"page", "pages"` for a PDF |
+| `POST /ocr` | `rotate=90\|180\|270` (optional, clockwise) or `orient=auto` (optional), `channel=red` (optional); `page=N` (from 1) for a PDF | `{"lines": [{"text", "box", "score"}], "width", "height", "model", "latency_ms"}`, plus `"rotate"` with `orient=auto`, `"page", "pages"` for a PDF |
 | `POST /line` | `box=x0,y0,x1,y1` | `{"text", "score", "model"}`: the recogniser alone on that box (padded by a quarter of its height) |
 | `POST /crop` | `box=x0,y0,x1,y1` (repeat `box=` for several), `redact=x0,y0,x1,y1;...` (optional) | one box: a PNG; several: `{"crops": [base64 PNG, ...]}`. Padded by an eighth of the box height, at most 640 px wide; redacted areas black |
 | `POST /rotate` | `rotate=90\|180\|270` | the page turned, as a JPEG (quality 92) |
@@ -67,6 +67,16 @@ is applied and the long side is capped at 2000 px. Errors are JSON `{"error": "<
 stays. The lines it finds are read from the page as sent. It is for pages whose coloured background print gets found
 as text (the yellow pattern of a Nepali citizenship certificate). Text printed in red, orange or pink is faint to the
 finder and may be missed, so it is off unless a request asks for it, and every other answer is unchanged.
+
+`orient=auto` reads a page that was sent turned. The text finder runs once; if most clear lines are taller than they
+are wide, the page is a quarter turn. The four longest lines are then read as cut and turned 180°, and the
+length-weighted gain in score says whether the page is upside down. A turned page is turned upright and read again; an
+upright one is read from the same boxes, so its answer is the plain `/ocr` answer plus `"rotate": 0`. `"rotate"` is
+the clockwise turn applied (`0`, `90`, `180`, `270`, the value `/rotate` takes), or `null` when the gain is within
+0.05 either way and the page is read as sent; `width` and `height` are the upright page's. It cannot be combined
+with `rotate=`. It needs no other model. On an upright page it reads the four longest lines once more, turned (on 66
+upright test pages a median 21% more recogniser work, 42% at the 90th percentile; the detector is not run again); a
+turned page is read a second time, upright.
 
 **PDF pages** (`pdf` feature, which the image has; off until `OCRBLAZE_PDF_MAX_BYTES` is set): `/ocr?page=N` with
 `application/pdf` reads one page, drawn at 300 dpi with its long side capped at `OCRBLAZE_MAX_SIDE`. It is meant for
@@ -128,6 +138,7 @@ for line in ocr.read(&page)? {
     println!("{} {:.4} {:?}", line.text, line.score, line.bbox);
 }
 let (text, score) = ocr.read_line(&one_line_image)?;
+let (lines, turn) = ocr.read_upright(&page)?; // turn: Some(0 | 90 | 180 | 270) or None, as `orient=auto`
 ```
 
 `cargo run --release --example read -- models page.ppm` reads a binary PPM (`convert page.png page.ppm`).

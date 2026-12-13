@@ -606,6 +606,28 @@ pub fn get_rotate_crop_image(img: &Img, p: [[f32; 2]; 4]) -> Img {
     }
 }
 
+/// numpy.rot90(img, k): k = 1 a quarter turn anticlockwise, -1 clockwise, 2 a half turn.
+pub fn turn(s: Img, k: i32) -> Img {
+    let k = k.rem_euclid(4);
+    if k == 0 {
+        return s;
+    }
+    let (w, h) = if k == 2 { (s.w, s.h) } else { (s.h, s.w) };
+    let mut d = vec![0u8; s.d.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match k {
+                1 => (s.w - 1 - y, x),
+                2 => (s.w - 1 - x, s.h - 1 - y),
+                _ => (y, s.h - 1 - x),
+            };
+            let (o, i) = ((y * w + x) * s.c, (sy * s.w + sx) * s.c);
+            d[o..o + s.c].copy_from_slice(&s.d[i..i + s.c]);
+        }
+    }
+    Img { w, h, c: s.c, d }
+}
+
 /// np.rot90 (counter-clockwise): out[i][j] = in[j][w-1-i].
 fn rot90(s: &Img) -> Img {
     let mut o = Img::new(s.h, s.w, s.c);

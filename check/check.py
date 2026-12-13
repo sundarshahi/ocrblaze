@@ -196,12 +196,25 @@ else:
         same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
         if same / len(want) < 0.9:
             fails.append("upside-down parity")
+        # orient=auto finds the turn itself: an upright page reads exactly as without it, turned ones come back upright.
+        s, plain = call("POST", "/ocr", png, "image/png", token=TOKEN)
+        s, b = call("POST", "/ocr?orient=auto", png, "image/png", token=TOKEN)
+        expect("orient=auto upright: no turn, same lines", (s, b.get("rotate"), b.get("lines") == plain.get("lines")),
+               (200, 0, True))
+        for turn, copy in ((90, turned), (180, flipped)):
+            s, b = call("POST", "/ocr?orient=auto", copy, "image/jpeg", token=TOKEN)
+            expect(f"orient=auto finds a page turned {turn}", (s, b.get("rotate"), b.get("width"), b.get("height")),
+                   (200, 360 - turn, 900, 1300))
+            same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
+            if same / len(want) < 0.9:
+                fails.append(f"orient=auto parity {turn}")
     # channel=red reads the page's red channel alone. The specimen is printed in black, so it reads the same.
     s, b = call("POST", "/ocr?channel=red", png, "image/png", token=TOKEN)
     same = sum((Counter(line["text"] for line in b.get("lines", [])) & Counter(want)).values())
     expect("channel=red: black print is still read", (s, same / len(want) >= 0.95), (200, True))
     for path in ("/rotate", "/rotate?rotate=135", "/ocr?rotate=45", "/ocr?rotate=90&x=1", "/ocr?angle=90",
-                 "/ocr?channel=blue", "/rotate?rotate=90&channel=red"):
+                 "/ocr?channel=blue", "/rotate?rotate=90&channel=red", "/ocr?orient=auto&rotate=90",
+                 "/ocr?orient=sideways", "/ocr?orient=auto&orient=auto", "/rotate?orient=auto"):
         expect(f"bad rotation {path}", call("POST", path, png, "image/png", token=TOKEN), (400, {"error": "bad_rotate"}))
     expect("rotate needs the token", call("POST", "/rotate?rotate=90", png, "image/png"), (401, {"error": "unauthorized"}))
     expect("rotate over 4 MB refused", call("POST", "/rotate?rotate=90", b"\x00" * (4 * 1024 * 1024 + 1), "image/png",

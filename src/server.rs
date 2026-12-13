@@ -67,7 +67,16 @@ pub trait Backend: Send + Sync + 'static {
     /// The engine on the whole page. The server holds the engine lock: one read/line call at a time.
     /// `red` (`/ocr?channel=red`): the text finder sees the page's red channel alone; lines are read from the page.
     /// Past `until` (OCRBLAZE_PAGE_TIMEOUT_S after the read starts) the page is given up: 400 page_too_slow.
-    fn read(&self, page: &Self::Page, red: bool, until: Instant) -> Result<Vec<Line>, OcrError>;
+    /// `orient` (`/ocr?orient=auto`): the page is put upright first. The second half of the answer is Some(the
+    /// clockwise turn, 0/90/180/270, that made it upright), with the lines read from the upright page; None when it
+    /// could not be told (or `orient` is off) and the page was read as it is.
+    fn read(
+        &self,
+        page: &Self::Page,
+        red: bool,
+        orient: bool,
+        until: Instant,
+    ) -> Result<(Vec<Line>, Option<u16>), OcrError>;
     /// The recogniser alone on `rect` (x0, y0, x1, y1): line_crop's rectangle, already padded and clipped by the
     /// server. ("", 0.0) when nothing is read; the score already rounded to 4 digits. Under the engine lock.
     fn line(&self, page: &Self::Page, rect: [u32; 4]) -> Result<(String, f64), OcrError>;
@@ -1009,16 +1018,18 @@ impl<B: Backend> Conn<'_, B> {
         Ok(k)
     }
 
-    /// /ocr's `channel=red`, alone or beside `rotate=`: (the rest of the query, whether it was asked for).
-    fn channel<'q>(route: &str, query: &'q str) -> (&'q str, bool) {
+    /// An /ocr switch such as `channel=red`, alone or beside the other parameters: (the rest of the query, whether
+    /// it was asked for).
+    fn flag(route: &str, query: &str, flag: &str) -> (String, bool) {
         if route != "/ocr" {
-            return (query, false);
+            return (query.to_string(), false);
         }
-        let rest = match query {
-            "channel=red" => Some(""),
-            q => q.strip_suffix("&channel=red").or_else(|| q.strip_prefix("channel=red&")),
-        };
-        (rest.unwrap_or(query), rest.is_some())
+        let (on, rest): (Vec<&str>, Vec<&str>) = query.split('&').partition(|p| *p == flag);
+        if on.len() == 1 {
+            (rest.join("&"), true)
+        } else {
+            (query.to_string(), false) // absent, or repeated: left in the query, so it is refused as bad_rotate
+        }
     }
 
     /// The declared page type and body length, checked before the body is read: 415, then 411, then 400, 413.
@@ -1114,8 +1125,12 @@ impl<B: Backend> Conn<'_, B> {
         started: Instant,
     ) -> Result<(), Fail> {
         let (query, pdf_page) = if route == "/ocr" { split_page(query)? } else { (query.to_string(), None) };
-        let (query, red) = Self::channel(route, &query);
-        let quarter = Self::quarter(st, route, query)?;
+        let (query, red) = Self::flag(route, &query, "channel=red");
+        let (query, orient) = Self::flag(route, &query, "orient=auto");
+        if orient && !query.is_empty() {
+            return Err(OcrError::new(400, "bad_rotate").into()); // a turn is either asked for or found, not both
+        }
+        let quarter = Self::quarter(st, route, &query)?;
         let (ctype, length) = self.type_and_length(h, pdf_page.is_some())?;
         let src = match pdf_page {
             Some(n) if ctype == PDF => Src::Pdf(n),
@@ -1140,12 +1155,16 @@ impl<B: Backend> Conn<'_, B> {
         }
         let lines = {
             let t = Instant::now();
-            let lines = self.c.b.read(&page, red, after(self.c.s.page_s))?;
+            let read = self.c.b.read(&page, red, orient, after(self.c.s.page_s))?;
             st.page_ms = Some(ms(t));
-            lines
+            read
         };
         drop(engine);
-        let (w, h) = self.c.b.dims(&page);
+        let (lines, turn) = lines;
+        let (w, h) = match (self.c.b.dims(&page), turn) {
+            ((w, h), Some(90 | 270)) => (h, w),
+            (wh, _) => wh,
+        };
         let lines: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -1158,10 +1177,13 @@ impl<B: Backend> Conn<'_, B> {
                 )
             })
             .collect();
-        let of = match src {
+        let mut of = match src {
             Src::Pdf(n) => format!(", \"page\": {n}, \"pages\": {pages}"),
             Src::Image(_) => String::new(),
         };
+        if orient {
+            of += &format!(", \"rotate\": {}", turn.map_or("null".to_string(), |t| t.to_string()));
+        }
         let body = format!(
             "{{\"lines\": [{}], \"width\": {w}, \"height\": {h}{of}, \"model\": {}, \"latency_ms\": {}}}",
             lines.join(", "),
@@ -1469,13 +1491,13 @@ mod tests {
             fn dims(&self, _: &()) -> (usize, usize) {
                 (1, 1)
             }
-            fn read(&self, _: &(), _: bool, _: Instant) -> Result<Vec<Line>, OcrError> {
+            fn read(&self, _: &(), _: bool, _: bool, _: Instant) -> Result<(Vec<Line>, Option<u16>), OcrError> {
                 self.reads.fetch_add(1, SeqCst);
                 let mut open = self.open.lock().unwrap();
                 while !*open {
                     open = self.cv.wait(open).unwrap();
                 }
-                Ok(vec![])
+                Ok((vec![], None))
             }
             fn line(&self, _: &(), _: [u32; 4]) -> Result<(String, f64), OcrError> {
                 Ok((String::new(), 0.0))
@@ -1650,9 +1672,9 @@ mod tests {
             fn dims(&self, _: &()) -> (usize, usize) {
                 (1, 1)
             }
-            fn read(&self, _: &(), _: bool, _: Instant) -> Result<Vec<Line>, OcrError> {
+            fn read(&self, _: &(), _: bool, _: bool, _: Instant) -> Result<(Vec<Line>, Option<u16>), OcrError> {
                 self.reads.fetch_add(1, SeqCst);
-                Ok(vec![])
+                Ok((vec![], None))
             }
             fn line(&self, _: &(), _: [u32; 4]) -> Result<(String, f64), OcrError> {
                 Ok((String::new(), 0.0))
@@ -1696,7 +1718,7 @@ mod tests {
             fn dims(&self, _: &()) -> (usize, usize) {
                 (1, 1)
             }
-            fn read(&self, _: &(), _: bool, until: Instant) -> Result<Vec<Line>, OcrError> {
+            fn read(&self, _: &(), _: bool, _: bool, until: Instant) -> Result<(Vec<Line>, Option<u16>), OcrError> {
                 *self.left.lock().unwrap() = left(until);
                 Err(OcrError::new(400, "page_too_slow"))
             }
